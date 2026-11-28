@@ -132,7 +132,10 @@
   details.toolcall summary { color: #8198bd; font-size: 12px; cursor: pointer; }
   details.toolcall .tc-label { color: #5c6068; font-size: 11px; margin-top: 8px; }
   details.toolcall .tc { white-space: pre-wrap; color: #9095a0; font-size: 13px; margin-top: 3px; line-height: 1.7; word-break: break-word; }
-  .edittext { width: 100%; min-height: 140px; background: #17191e; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: inherit; line-height: 1.7; font-size: 14px; }
+  /* 编辑框：宽度定死为块的 100%（不给拖拽把手，否则能被拖窄/拖出块），高度由 JS 按全文撑开 */
+  .edittext { width: 100%; max-width: 100%; min-height: 140px; resize: none; overflow: hidden; background: #17191e; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: inherit; line-height: 1.7; font-size: 14px; }
+  .editnote { color: #e07a5f; font-size: 12px; line-height: 1.6; margin-top: 8px; }
+  .editnote:empty { display: none; }
 
   #composer { border-top: 1px solid var(--border); padding: 14px 24px 16px; background: var(--panel); }
   #composerInner { margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; position: relative; }
@@ -1064,19 +1067,68 @@ function updateBlock(node, e, i) {
   }
 }
 
-// 把块内容切换为编辑态
+// 编辑框按内容撑到全文高度（不设上限：设了就等于把滚动条请回来）。
+// 全局是 border-box，所以 scrollHeight 之外还要补上下边框，否则最后一行会被吃掉 2px。
+function fitEditText(ta) {
+  const cs = getComputedStyle(ta);
+  const border = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+  ta.style.height = 'auto';
+  ta.style.height = Math.ceil(ta.scrollHeight + border) + 'px';
+}
+
+// 把块内容切换为编辑态。
+// 退出编辑态由这里自己负责，不能指望保存回调里的 refreshSession()：增量对账只重建
+// 「签名变了」的块，内容没改时那个块一个字节都不会动，textarea 就会原地留着，看起来
+// 像保存没反应。所以内容没变时直接退出、连请求都不发（后端不做 diff，发了也只是把
+// 同一份内容原样写盘一遍）。
 function editBlock(div, text, onSave) {
   const c = div.querySelector('.content');
   const old = c.innerHTML;
   c.innerHTML = '';
   const ta = document.createElement('textarea');
   ta.className = 'edittext'; ta.value = text;
+  const note = document.createElement('div');
+  note.className = 'editnote';
   const row = document.createElement('div');
   row.style.cssText = 'margin-top:8px;display:flex;gap:8px;justify-content:flex-end';
-  const save = makeOpsBtn('保存', async () => { await onSave(ta.value); });
-  const cancel = makeOpsBtn('取消', () => { c.innerHTML = old; });
+  // 编辑中把窗口/侧栏拖窄会改变换行，撑好的高度就不够了；overflow:hidden 下不补这一刀，
+  // 正文尾部会被静默裁掉。只在宽度变化时重撑（高度变化不触发，避免自己跟自己循环）。
+  let ro = null;
+  let lastW = 0;
+  // 内容真改了的话 refreshSession() 会整块重建，c 已经脱管，回填到游离节点上无害
+  const close = () => { if (ro) ro.disconnect(); if (c.isConnected) c.innerHTML = old; };
+  const cancel = makeOpsBtn('取消', close);
+  const save = makeOpsBtn('保存', async () => {
+    if (save.disabled) return;
+    if (ta.value === text) { close(); return; }
+    save.disabled = true; cancel.disabled = true;
+    save.textContent = '保存中…';
+    note.textContent = '';
+    try {
+      await onSave(ta.value);
+      close();
+    } catch (err) {
+      // 生成中（409）、断网、历史已被别人截断（400）都在这里，别静默
+      note.textContent = '保存失败：' + ((err && err.message) || err);
+    } finally {
+      save.disabled = false; cancel.disabled = false;
+      save.textContent = '保存';
+    }
+  });
+  ta.addEventListener('input', () => fitEditText(ta));
   row.append(save, cancel);
-  c.append(ta, row);
+  c.append(ta, note, row);
+  fitEditText(ta);
+  if (window.ResizeObserver) {
+    ro = new ResizeObserver(() => {
+      if (!ta.isConnected) { ro.disconnect(); return; }
+      if (ta.clientWidth === lastW) return;
+      lastW = ta.clientWidth;
+      fitEditText(ta);
+    });
+    lastW = ta.clientWidth;
+    ro.observe(ta);
+  }
 }
 
 // ---------- 流式对话 ----------
