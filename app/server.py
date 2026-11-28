@@ -1,16 +1,19 @@
 """FastAPI 服务端：页面、会话管理、流式对话。"""
 
 import asyncio
+import html
 import json
 import logging
 import time
+import unicodedata
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from app import __version__, auth, core, tools, world
+from app import __version__, auth, core, media, tools, world
 from app.config import COMPACT_KEEP_TURNS_MAX
 from app.llm import (
     build_request,
@@ -26,6 +29,69 @@ STATIC = core.ROOT / "app" / "static"
 
 # 单页应用、文件少且常改：禁用缓存，避免浏览器拿旧版 JS
 NO_CACHE = {"Cache-Control": "no-cache"}
+
+# resolver 找不到 ref / 快照失败时返回的错误图。ref 是模型写的路径，显示前
+# 做 XML 转义和按显示宽度截断；完整值放在 <title> 里，鼠标悬停可见。
+_IMAGE_ERROR_MAX_UNITS = 74
+
+
+def _char_units(ch: str) -> int:
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _take_units(text: str, limit: int, from_end: bool = False) -> str:
+    chars = reversed(text) if from_end else text
+    out: list[str] = []
+    used = 0
+    for ch in chars:
+        width = _char_units(ch)
+        if used + width > limit:
+            break
+        out.append(ch)
+        used += width
+    value = "".join(out)
+    return value[::-1] if from_end else value
+
+
+def _display_ref(ref: str) -> str:
+    """把路径压成一行；太长时按显示宽度保留头尾，至少能看见文件名。"""
+    ref = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in ref)
+    if sum(_char_units(ch) for ch in ref) <= _IMAGE_ERROR_MAX_UNITS:
+        return ref
+    half = (_IMAGE_ERROR_MAX_UNITS - 1) // 2
+    return _take_units(ref, half) + "…" + _take_units(ref, half, from_end=True)
+
+
+def _image_error(ref: str = "") -> Response:
+    ref = "".join(ch if ch >= " " and ch != "\x7f" else " " for ch in (ref or ""))
+    visible = _display_ref(ref)
+    title = html.escape(ref or "图片不可用", quote=True)
+    path = (
+        '<text x="16" y="64" fill="#a9adb8" '
+        'font-family="Consolas, monospace" font-size="11">'
+        f"{html.escape(visible, quote=True)}</text>"
+        if visible
+        else ""
+    )
+    svg = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="520" height="104" viewBox="0 0 520 104">'
+        f"<title>{title}</title>"
+        '<rect width="520" height="104" rx="12" fill="#24262b" stroke="#35383e"/>'
+        '<text x="16" y="34" fill="#e07a5f" '
+        'font-family="system-ui, sans-serif" font-size="13">图片不可用</text>'
+        f"{path}"
+        "</svg>"
+    )
+    return Response(
+        content=svg,
+        media_type="image/svg+xml",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )
 
 
 @asynccontextmanager
@@ -286,6 +352,75 @@ def get_session(name: str, history_from: int = 0, user: str | None = Depends(cur
         raise HTTPException(400, str(e))
 
 
+@app.get("/api/sessions/{name}/assets/{asset}")
+def get_asset(name: str, asset: str, user: str | None = Depends(current_user)):
+    """会话内图片快照。asset 是 <sha256>.<ext>，内容不可变，所以可以长缓存。
+
+    路径不带用户前缀，作用域由 cookie 决定（与其他会话端点一致）；文件名严格校验，
+    只能命中本会话 assets 目录，杜绝 ../ 穿越与跨用户读取。
+    """
+    if not media.valid_asset_id(asset):
+        raise HTTPException(400, "非法的图片标识")
+    key = _key(user, name)
+    try:
+        core.load_state(key)
+    except FileNotFoundError:
+        raise HTTPException(404, "session 不存在")
+    path = media.asset_path(key, asset)
+    if not path.is_file():
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(
+        path,
+        media_type=media.mime_for(asset),
+        headers={
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )
+
+
+@app.get("/api/sessions/{name}/turns/{index}/image")
+def get_turn_image(
+    name: str,
+    index: int,
+    ref: str,
+    user: str | None = Depends(current_user),
+):
+    """把模型写的本地 ref 解析成该 turn 的快照。
+
+    只做查表：ref 必须正好是该块 images 里的旧引用。编辑时改了 ref 就查不到，
+    返回带该路径的「图片不可用」图，绝不读文件或补快照。命中后用 302 去已有
+    immutable asset 端点，资源本身仍然可以长缓存。
+    """
+    if not ref or len(ref) > 8192:
+        return _image_error(ref)
+    key = _key(user, name)
+    try:
+        history = core.load_history(key)
+    except FileNotFoundError:
+        raise HTTPException(404, "session 不存在")
+    if not (0 <= index < len(history)):
+        raise HTTPException(404, "turn 不存在")
+    entry = history[index]
+    if entry.get("role") != "assistant":
+        raise HTTPException(404, "turn 不是 AI 块")
+    item = next(
+        (x for x in (entry.get("images") or []) if x.get("ref") == ref),
+        None,
+    )
+    if not item or not item.get("asset"):
+        return _image_error(ref)
+    asset = str(item["asset"])
+    if not media.valid_asset_id(asset) or not media.asset_path(key, asset).is_file():
+        return _image_error(ref)
+    return RedirectResponse(
+        f"/api/sessions/{quote(name, safe='')}/assets/{quote(asset, safe='')}",
+        status_code=302,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/sessions/{name}/dismiss_error")
 async def dismiss_error(name: str, user: str | None = Depends(current_user)):
     """用户点了「知道了」：清掉侧栏/会话页的最近失败状态（不改历史）。"""
@@ -464,13 +599,16 @@ class EditAI(BaseModel):
 @app.post("/api/sessions/{name}/edit_ai")
 async def edit_ai(name: str, req: EditAI, user: str | None = Depends(current_user)):
     key = _key(user, name)
+    # 编辑只改正文，不重新快照：images 是生成时冻结的块级映射。新正文里的
+    # 本地 ref 如果在旧 mapping 里找不到，前端渲染出的 resolver URL 会返回错误图。
     async with _lock_for(key):
         _busy(key)
         history = core.load_history(key)
         if not (0 <= req.index < len(history)) or history[req.index]["role"] != "assistant":
             raise HTTPException(400, "目标不是 AI 块")
-        history[req.index]["content"] = req.content
-        history[req.index]["options"] = req.options
+        entry = history[req.index]
+        entry["content"] = req.content
+        entry["options"] = req.options
         core.save_history(key, history)
     return {"ok": True}
 
@@ -622,11 +760,13 @@ async def _tail(gen: dict):
 
 
 def _persist(name, history, mode, user_input, draft, content, options, reasoning,
-             tool_calls, error=None, options_error=None, options_raw=None, interrupted=None):
+             tool_calls, error=None, options_error=None, options_raw=None, interrupted=None,
+             images=None):
     """把本轮结果落盘。
 
     用户块不在这里追加：_prepare 开局时就把它写进 history 了（这样进程被 kill 也不丢
-    用户输入），这里只补上助手那一块。
+    用户输入），这里只补上助手那一块。图片快照由调用方在落盘前生成并传进来，
+    正文原文保持模型原话，块上只挂 ref -> 不可变快照的映射（见 app.media）。
     """
     entry = {
         "role": "assistant",
@@ -634,6 +774,8 @@ def _persist(name, history, mode, user_input, draft, content, options, reasoning
         "options": options,
         "reasoning": reasoning,
     }
+    if images:
+        entry["images"] = images
     # 生成失败时落盘的错误说明(前端显示;build_input 回放时忽略,不进模型上下文)
     if error:
         entry["error"] = error
@@ -797,7 +939,7 @@ async def _run(gen: dict, prep: dict) -> None:
                 _emit(gen, {"type": "options_error", "message": options_error, "raw": options_raw})
             else:
                 _emit(gen, {"type": "options", "options": options})
-        # 成功后一次性落盘
+        # 成功后一次性落盘（图片快照在这一刻生成；前端用 turn+ref 的 resolver 取图）
         entry = _persist(
             name,
             history,
@@ -810,6 +952,7 @@ async def _run(gen: dict, prep: dict) -> None:
             tool_calls,
             options_error=options_error,
             options_raw=options_raw,
+            images=await media.snapshot(name, done["content"] or ""),
         )
         # 世界状态随历史提交,快照键为落盘后的历史长度
         world.commit_turn(name, len(history))
@@ -818,18 +961,20 @@ async def _run(gen: dict, prep: dict) -> None:
     except asyncio.CancelledError:
         # 用户打断：半截输出落盘，由用户手动回滚、修改或就地重试
         if streaming_started:
+            interrupted_content = partial_content or "（输出已被打断）"
             entry = _persist(
                 name,
                 history,
                 mode,
                 user_input,
                 draft,
-                partial_content or "（输出已被打断）",
+                interrupted_content,
                 [],
                 tail_reasoning,
                 tool_calls,
                 # 选项阶段被打断时正文已完整落盘，只是选项没拿到；正文阶段则是半截。
                 interrupted="options" if options_started else "body",
+                images=await media.snapshot(name, interrupted_content),
             )
             # 半截回合已进历史,其世界状态改动一并提交,保持叙事与状态一致
             world.commit_turn(name, len(history))
@@ -851,17 +996,19 @@ async def _run(gen: dict, prep: dict) -> None:
         logger.exception("会话 %s 生成失败", name)
         _set_session_error(name, str(e))
         if streaming_started:
+            failed_content = partial_content or "（生成失败，无正文输出）"
             entry = _persist(
                 name,
                 history,
                 mode,
                 user_input,
                 draft,
-                partial_content or "（生成失败，无正文输出）",
+                failed_content,
                 [],
                 tail_reasoning,
                 tool_calls,
                 error=str(e),
+                images=await media.snapshot(name, failed_content),
             )
             world.commit_turn(name, len(history))
             _emit(gen, _saved_event(entry, history, mode))
@@ -1105,15 +1252,17 @@ def _summary_content(text: str, dump: str) -> str:
 
 
 def _summary_entry(text: str, dump: str, archive: str, dropped: int,
-                   options: list, options_error: str, options_raw: str) -> dict:
+                   options: list, options_error: str, options_raw: str,
+                   images: list | None = None) -> dict:
     """压缩后的摘要块。role=assistant + content，就是一条能直接进 build_input 的普通块。
 
     world 状态与代码源码紧跟在摘要后面（dump 由代码生成，不花模型输出），这样模型压缩
     后仍然知道自己 state 里有什么、有哪些函数可以调用——否则它会丢掉全部账本记忆。
     """
-    return {
+    content = _summary_content(text, dump)
+    entry = {
         "role": "assistant",
-        "content": _summary_content(text, dump),
+        "content": content,
         "options": options,
         "compacted": True,
         "compacted_at": time.time(),
@@ -1121,8 +1270,13 @@ def _summary_entry(text: str, dump: str, archive: str, dropped: int,
         "compacted_from": dropped,
         # 压缩前完整历史的会话 id（普通会话，留在侧栏，可点开继续看）
         "archive": archive,
-        **({"options_error": options_error, "options_raw": options_raw} if options_error else {}),
     }
+    if options_error:
+        entry["options_error"] = options_error
+        entry["options_raw"] = options_raw
+    if images:
+        entry["images"] = images
+    return entry
 
 
 async def _run_compact(gen: dict, prep: dict) -> None:
@@ -1146,6 +1300,10 @@ async def _run_compact(gen: dict, prep: dict) -> None:
         if error:
             raise ValueError(f"压缩失败：{error}")
         dump = world.dump_text(name)
+        summary_text = _summary_content(text, dump)
+        # 摘要也是一次模型输出：正文里的图片同样要冻结，否则 keep_turns=0 时
+        # 摘要里的引用会读到被覆盖后的源文件。
+        images = await media.snapshot(name, summary_text)
         # keep_turns=0 时摘要块就是新历史的最后一轮，选项跟着它走：压缩前那一轮已经问出过
         # 选项就直接沿用——那是同一段剧情的延续，重问一遍只会换个措辞、白花一次请求；没有
         # 才补问一次（走正文结束后那同一个选项请求，同一份 turn，前缀正好是下一次正文请求
@@ -1157,7 +1315,7 @@ async def _run_compact(gen: dict, prep: dict) -> None:
             try:
                 options, options_error, options_raw = await generate_options(
                     core.build_options_input(
-                        prep["state"], [], _summary_content(text, dump), [], "", prep["turn"]
+                        prep["state"], [], summary_text, [], "", prep["turn"]
                     ),
                     prep["turn"],
                 )
@@ -1179,7 +1337,8 @@ async def _run_compact(gen: dict, prep: dict) -> None:
                        len(history))
             new_history = [
                 _summary_entry(
-                    text, dump, archive_state["id"], cut, options, options_error, options_raw
+                    text, dump, archive_state["id"], cut, options, options_error, options_raw,
+                    images,
                 )
             ] + history[cut:]
             core.save_history(name, new_history)

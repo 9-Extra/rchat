@@ -13,7 +13,6 @@
 `web_tools` 是唯一允许延迟校验的：没写这一段不算错（不启用联网工具的预设用不上它），
 写了就必须完整 —— 所以它在这里保持「原始映射 + 访问时才解析」的形态，见 `Settings.web_tools()`。
 """
-from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -57,6 +56,10 @@ WEB_TOOL_COUNT_MAX = 50
 
 # 全服务器同时在跑的生成上限
 DEFAULT_MAX_CONCURRENT_GENERATIONS = 4
+
+# 图片快照：单张本地图片字节上限
+DEFAULT_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+IMAGE_MAX_BYTES_MAX = 50 * 1024 * 1024
 
 # 登录态有效期（天）
 DEFAULT_SESSION_TTL_DAYS = 30
@@ -272,6 +275,29 @@ def parse_server(raw) -> ServerSettings:
     return ServerSettings(max_concurrent_generations=size)
 
 
+# ---------- 图片快照 ----------
+
+
+@dataclass(frozen=True, slots=True)
+class ImageSettings:
+    max_bytes: int = DEFAULT_IMAGE_MAX_BYTES
+
+
+def parse_images(raw) -> ImageSettings:
+    """解析 images 段。只保留本地图片快照的单张大小上限。"""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"config.yaml 的 images 不是映射: {raw!r}")
+    size = raw.get("max_bytes", DEFAULT_IMAGE_MAX_BYTES)
+    if not _is_int(size) or not 1 <= size <= IMAGE_MAX_BYTES_MAX:
+        raise ValueError(
+            f"config.yaml 的 images.max_bytes 非法: {size!r}"
+            f"（应为 1~{IMAGE_MAX_BYTES_MAX} 的整数）"
+        )
+    return ImageSettings(max_bytes=size)
+
+
 # ---------- 静态配置 ----------
 
 
@@ -288,6 +314,7 @@ class Settings:
     user_agent: str | None = None
     auth: AuthSettings = field(default_factory=lambda: AuthSettings(False, {}, DEFAULT_SESSION_TTL_DAYS * 86400, False))
     server: ServerSettings = field(default_factory=ServerSettings)
+    images: ImageSettings = field(default_factory=ImageSettings)
     # web_tools 段的原始映射：None = 没写这一段（不算错）。校验推迟到真正要用的地方
     web_tools_raw: Mapping | None = None
 
@@ -352,6 +379,7 @@ class Settings:
             user_agent=user_agent,
             auth=parse_auth(raw.get("auth")),
             server=parse_server(raw.get("server")),
+            images=parse_images(raw.get("images")),
             web_tools_raw=web_tools_raw,
         )
 

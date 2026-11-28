@@ -48,6 +48,7 @@
 - 一切落盘走 `core._atomic_write_text`（同目录临时名 + `os.replace` + 每路径进程内锁）。不用它的后果是实测过的：同步端点跑在线程池里，两人同时写同一文件，每 1000 次约 39 次失败（Linux `FileNotFoundError`、Windows `WinError 32`）。
 - `history.jsonl` 有进程内解析缓存（`core._HISTORY_CACHE`，按 `mtime_ns + size` 认文件）。读一律走 `load_history`：它返回**浅拷贝**（list + 每项 dict），调用方可以 append / pop / 改顶层键；写必须走 `save_history`，它写后立即失效。别原地改嵌套的 `options` / `tool_calls` 列表，也别绕过 `save_history` 直接写文件——那样要等文件时间/长度变化才失效。缓存有 32 MiB 总量、16 MiB 单文件上限，超了按插入顺序淘汰或干脆不缓存；`count_turns` 走只读视图，不再拷贝。
 - 用户输入在 `_prepare` 时就落盘，助手块由 `_persist` 补。不要合并成「一轮结束才写」——进程被 kill 会丢用户刚打的那句话。
+- AI 图片：`images` 是**生成时冻结**的块级 ref→asset 映射；`edit_ai` 只改 `content`/`options`，**不重新快照**。前端把本地 image token 改写成 `/api/sessions/{name}/turns/{index}/image?ref=...`，后端只查该块 `images`，命中 302 到 immutable asset，查不到或 `error` 返回带 ref 路径的固定错误 SVG，绝不读文件。图片语法只认 `![alt](<path>)`；前端 marked token 与后端 `_IMAGE_RE` 必须对 ref 认定一致，别再给裸空格加兜底。
 - 末尾是 user 块 = 可恢复状态（上一轮没写出来），前端据此把发送按钮变成「继续」并走 `/regenerate`。
 - **玩家的第一句就是「开局」**：新会话不带开局，前端把角色卡的 `<game_beginning>` 全文列成候选（`GET /api/sessions/{name}` 在 history 为空且没有开场输入时附 `card_beginnings`），点「立即开始」或「加入输入框」后作为输入发送。发送时存进 `state.opening_input`，由预设 section 的 `{{user_input}}` 渲染；它不落 history，所以首轮落盘后 history 以 assistant 块开头（和 `/start` 同形，`compact_cut` 已处理）。前端单独画「开场输入」块（可改，走 `POST /api/sessions/{name}/opening_input`），改它等于改前缀。**这是对话内容里唯一不进 history 的一块；再想加类似的 macro 前先问「能不能只靠 history 表达」。** 宏只有 `{{user_input}}`，没有 `{{game_beginning}}`：后者只是角色卡里的候选文本标签。
 

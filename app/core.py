@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import shutil
 import secrets
 import threading
 import time
@@ -504,6 +505,23 @@ def _atomic_write_text(path: Path, text: str) -> None:
             raise
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """二进制版的 _atomic_write_text（图片快照用）。同样是临时名 + os.replace + 进程内锁。"""
+    with _write_lock(path):
+        tmp = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        )
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
 def _split_frontmatter(text: str):
     if text.startswith("---"):
         m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.S)
@@ -787,7 +805,13 @@ def fork_session(name: str, index: int, suffix: str = "fork") -> dict:
         # fork 是新对话,重新生成 chat_id,不与原会话共用
         "chat_id": str(uuid.uuid4()),
     }
-    _session_dir(session_key(user, new_name)).mkdir(parents=True)
+    new_dir = _session_dir(session_key(user, new_name))
+    new_dir.mkdir(parents=True)
+    # 图片快照按内容寻址、跨轮共享：历史复制过去就得把 assets 一起复制，
+    # 否则分支（以及压缩前的 archive）里旧回合的图片会指向空目录。
+    src_assets = _session_dir(name) / "assets"
+    if src_assets.is_dir():
+        shutil.copytree(src_assets, new_dir / "assets", dirs_exist_ok=True)
     save_state(new_state)
     save_history(session_key(user, new_name), history[:index])
     return new_state
