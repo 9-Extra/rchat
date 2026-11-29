@@ -8,6 +8,11 @@
    预设作者按 parse_options 的固定协议写清楚。这次请求必须与正文请求共用同一份 TurnConfig
    （同 model / tools / thinking 配置、不加 response_format），否则端点侧的前缀缓存整体
    失效（实测：这三者任一变化，命中率从 98% 掉到 6%）。
+
+工具循环里「一轮 = 一次模型响应」：这一轮产生的思考与它发起的（带结果的）工具调用合成一个
+「回合」，由 `core.append_round` 追加进请求，并作为 `round` 事件交给 server 落盘。history
+回放走的是同一个 `core.append_round`，所以线上发出去的那一段和之后重建的逐字相同——这是
+前缀缓存的前提，也是「同一段思考不会因为多个 function_call 被复制好几遍」的保证。
 """
 import logging
 
@@ -219,7 +224,11 @@ async def stream_body(input_items: list, turn: TurnConfig, run_tool):
       {"type": "reasoning", "delta": str}
       {"type": "content", "delta": str}
       {"type": "tool", "name": str, "arguments": str, "result": str, "reasoning": str}
+      {"type": "round", "round": {"reasoning": str, "calls": [...]}}   ← 只落盘，不转发
       {"type": "done", "content": str, "reasoning": str}
+
+    "round" 是每跑完一轮就发出一次的回合记录（带工具结果），server 收进 history 的
+    rounds；它已经由 `_close_round` 同时拼进了 input_items，所以不要重复拼接。
     """
     if turn.endpoint.api_type == "chat_completions":
         async for event in _stream_body_chat_completions(input_items, turn, run_tool):
@@ -242,33 +251,48 @@ def _empty_output_error(status: str, *, streamed: bool) -> str:
     return "模型未输出任何内容"
 
 
-def _note_reasoning(reasonings: dict, round_output: list, item_id) -> None:
-    """按第一次出现的位置记录一个 reasoning 项（只记一次，文本后填）。"""
-    if item_id not in reasonings:
-        reasonings[item_id] = ""
-        round_output.append({"kind": "reasoning", "ref": item_id})
+async def _execute_calls(rnd: dict, run_tool):
+    """逐个执行这一轮的调用，把结果填进回合，并把工具事件 yield 给前端（边跑边显示）。
+
+    执行发生在整条流结束之后：分片是按 item_id / index 归位的，只有流结束才拿得到完整参数。
+    """
+    for c in rnd["calls"]:
+        c["result"] = await run_tool(c["name"], c["arguments"])
+        yield {"type": "tool", "id": c["id"], "name": c["name"], "arguments": c["arguments"],
+               "result": c["result"], "reasoning": rnd["reasoning"] or core.REASONING_PLACEHOLDER}
+
+
+def _close_round(input_items: list, turn: TurnConfig, rnd: dict) -> dict:
+    """把跑完的一轮拼进本次请求（与 history 回放共用 core.append_round），返回落盘用的事件。"""
+    core.append_round(input_items, turn.endpoint.api_type, rnd)
+    return {"type": "round", "round": rnd}
 
 
 async def _stream_body_responses(input_items: list, turn: TurnConfig, run_tool):
-    """Responses API 流式调用实现（内含工具循环，某一轮没有工具调用即回合结束）。"""
-    # 思维链按模型实际产生的那一项回放，位置照原样；但 deepseek-flash 的 /responses 还要求
-    # 「每个 function_call 前都有各自的一份 reasoning_text」，缺了直接 400 —— 实测一轮里两个
-    # function_call 只回放一份真文本会 400，连它自己产出的 trace 原样回放也会 400。
-    # 所以每轮按调用逐个护航：轮首那份真实思考算第一份，其后每个调用再补一个单空格占位
-    # （已实测合法；空字符串不合法），不重复长文本。老的写法是把整轮思考在每个项前各挂一份，
-    # 约束是对的，但同一段长文本会被重复喂回去好几遍。
-    last_reasoning = ""  # 本回合最近一轮的非空思考，仅用于前端展示与收尾事件的兜底
-    PLACEHOLDER = " "
+    """Responses API 流式调用实现（内含工具循环，某一轮没有工具调用即回合结束）。
+
+    每轮跑完记成一个「回合」（这一轮的思考 + 带结果的调用）：用 core.append_round 追加进
+    本次请求，并把同一个回合 yield 给 server 落盘。下一轮从 history 重建走的是同一个
+    core.append_round，所以线上发出去的那一段和之后回放的逐字相同（前缀缓存的前提）。
+
+    思考按 item 归因（同一轮可能有多个 reasoning 项，deltas 与 done 各归自己的 item），
+    真实文本只在第一个调用前放一份，其余调用前用单空格占位。
+    """
+    content = ""  # 整个回合累积的正文（跨轮次，全部对用户可见）
     async with _make_client(turn) as client:
-        content = ""  # 整个回合累积的正文(跨轮次,全部对用户可见)
         for _ in range(MAX_ROUNDS):
-            round_reasoning = ""  # 本轮所有 reasoning 项的文本拼接（展示用）
             reasonings = {}  # reasoning 项 id -> 该项自己的思考文本
-            calls = []  # 本轮的 function_call: [{"call_id", "name", "arguments"}]
+            order = []  # 思考项的到达顺序（同轮多项时按它拼成这一轮的思考）
+            round_text = ""  # 这一轮模型说的话（跨轮累积的是 content）
+            calls = []  # 本轮调用: [{"id", "name", "arguments"}]
             by_item = {}  # function_call item_id -> calls 中的下标
-            texts = {}  # message item_id -> 本轮该消息项累积的文本
-            round_output = []
             cut = ""  # 本轮为什么没跑完（response.incomplete，如 max_output_tokens）
+
+            def note(item_id):
+                if item_id not in reasonings:
+                    reasonings[item_id] = ""
+                    order.append(item_id)
+
             async for event in client.stream(
                 build_request(input_items, turn), headers=_turn_headers(turn)
             ):
@@ -276,44 +300,37 @@ async def _stream_body_responses(input_items: list, turn: TurnConfig, run_tool):
                 if etype == "response.reasoning_text.delta":
                     delta = event.get("delta") or ""
                     item_id = event.get("item_id")
-                    round_reasoning += delta
-                    _note_reasoning(reasonings, round_output, item_id)
+                    note(item_id)
                     reasonings[item_id] += delta
-                    yield {"type": "reasoning", "delta": delta}
+                    if delta:
+                        yield {"type": "reasoning", "delta": delta}
                 elif etype == "response.reasoning_text.done":
                     # done 带完整文本（有的实现只发 done 不发 delta），以它为准
                     item_id = event.get("item_id")
-                    _note_reasoning(reasonings, round_output, item_id)
-                    reasonings[item_id] = event.get("text") or reasonings[item_id]
+                    note(item_id)
+                    full = event.get("text") or ""
+                    if full and full != reasonings[item_id]:
+                        if not reasonings[item_id]:
+                            yield {"type": "reasoning", "delta": full}
+                        reasonings[item_id] = full
                 elif etype == "response.output_item.added":
                     item = event.get("item") or {}
                     itype = item.get("type")
                     if itype == "reasoning":
-                        _note_reasoning(reasonings, round_output, item.get("id"))
+                        note(item.get("id"))
                     elif itype == "function_call":
                         by_item[item.get("id")] = len(calls)
-                        c = {"call_id": item.get("call_id"), "name": item.get("name"), "arguments": ""}
-                        calls.append(c)
-                        round_output.append({"kind": "call", "call": c})
-                    elif itype == "message":
-                        texts[item.get("id")] = ""
-                        round_output.append({"kind": "text", "ref": item.get("id")})
+                        calls.append({"id": item.get("call_id"), "name": item.get("name"), "arguments": ""})
                 elif etype == "response.output_text.delta":
                     delta = event.get("delta") or ""
-                    item_id = event.get("item_id")
-                    content += delta
-                    yield {"type": "content", "delta": delta}
-                    if item_id not in texts:
-                        # 少数实现不发 message 项的 added 事件；不补登记的话这段正文就进不了
-                        # 本轮的 input（用户仍能看到——它已经进了 content）
-                        texts[item_id] = ""
-                        round_output.append({"kind": "text", "ref": item_id})
-                    texts[item_id] += delta
+                    if delta:
+                        content += delta
+                        round_text += delta
+                        yield {"type": "content", "delta": delta}
                 elif etype == "response.function_call_arguments.delta":
                     idx = by_item.get(event.get("item_id"))
-                    if idx is None:
-                        continue
-                    calls[idx]["arguments"] += event.get("delta") or ""
+                    if idx is not None:
+                        calls[idx]["arguments"] += event.get("delta") or ""
                 elif etype == "response.output_item.done":
                     item = event.get("item") or {}
                     idx = by_item.get(item.get("id"))
@@ -326,53 +343,16 @@ async def _stream_body_responses(input_items: list, turn: TurnConfig, run_tool):
                     error = (event.get("response") or {}).get("error")
                     raise RuntimeError(f"Responses API 失败: {error}")
 
-            n_reasoning = 0  # 本轮已追加的 reasoning 项数
-            n_calls = 0  # 本轮已追加的 function_call 数
-            for out in round_output:
-                if out["kind"] == "reasoning":
-                    input_items.append({
-                        "type": "reasoning",
-                        "content": [{"type": "reasoning_text",
-                                     "text": reasonings.get(out["ref"]) or PLACEHOLDER}],
-                    })
-                    n_reasoning += 1
-                elif out["kind"] == "text":
-                    text = texts.get(out["ref"], "")
-                    if text:
-                        input_items.append({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": text}],
-                        })
-                else:
-                    c = out["call"]
-                    result = await run_tool(c["name"], c["arguments"])
-                    call_reasoning = round_reasoning or last_reasoning or PLACEHOLDER
-                    yield {"type": "tool", "name": c["name"], "arguments": c["arguments"],
-                           "result": result, "reasoning": call_reasoning}
-                    if n_reasoning <= n_calls:
-                        # 这个调用还轮不到一份 reasoning（每个 function_call 都要各自的一份）
-                        input_items.append({
-                            "type": "reasoning",
-                            "content": [{"type": "reasoning_text", "text": PLACEHOLDER}],
-                        })
-                        n_reasoning += 1
-                    n_calls += 1
-                    input_items.append({
-                        "type": "function_call",
-                        "call_id": c["call_id"],
-                        "name": c["name"],
-                        "arguments": c["arguments"],
-                    })
-                    input_items.append({"type": "function_call_output", "call_id": c["call_id"], "output": result})
-            if round_reasoning:
-                last_reasoning = round_reasoning
-            if not calls:
+            reasoning = "".join(reasonings[item] for item in order)
+            rnd = {"reasoning": reasoning, "text": round_text, "calls": calls}
+            async for tool_event in _execute_calls(rnd, run_tool):
+                yield tool_event
+            yield _close_round(input_items, turn, rnd)
+            if not rnd["calls"]:
                 # 本轮没有任何工具调用 = 正文说完了,回合结束(选项另行请求)
                 if not content:
                     raise RuntimeError(_empty_output_error(cut, streamed=True))
-                yield {"type": "done", "content": content,
-                       "reasoning": round_reasoning or last_reasoning or PLACEHOLDER}
+                yield {"type": "done", "content": content, "reasoning": reasoning}
                 return
         raise RuntimeError(f"工具循环超过 {MAX_ROUNDS} 轮仍未结束回复,已中止")
 
@@ -406,14 +386,17 @@ def _delta_reasoning(delta: dict) -> str:
 
 
 async def _stream_body_chat_completions(messages: list, turn: TurnConfig, run_tool):
-    """Chat Completions API 流式调用实现（内含工具循环，某一轮没有工具调用即回合结束）。"""
-    last_reasoning = ""
-    PLACEHOLDER = " "
+    """Chat Completions API 流式调用实现（内含工具循环，某一轮没有工具调用即回合结束）。
+
+    形状与 Responses 对齐：一次模型响应 = 一个回合，两边的工具循环共用 core.append_round。
+    不同点只在渲染：这里一轮是「一条 assistant（全部 tool_calls）＋ 每条结果一条 tool」，
+    整轮思考只写在这条 assistant 消息上，不给每个调用复制一份。
+    """
+    content = ""  # 整个回合累积的正文（跨轮次，全部对用户可见）
     async with _make_client(turn) as client:
-        content = ""  # 整个回合累积的正文（跨轮次）
         for _ in range(MAX_ROUNDS):
-            round_reasoning = ""
-            round_text = ""  # 本轮新增的正文（回合级累积的是 content）
+            round_reasoning = ""  # 本轮模型产生的思考
+            round_text = ""  # 本轮模型说的话（跨轮累积的是 content）
             calls = []  # 本轮工具调用：[{"id", "type", "name", "arguments"}]
             finish_reason = ""  # 本轮上游给的结束原因（length = 被输出上限截断）
             async for chunk in client.stream(
@@ -448,41 +431,25 @@ async def _stream_body_chat_completions(messages: list, turn: TurnConfig, run_to
                     if func.get("arguments"):
                         call["arguments"] += func["arguments"]
 
-            if round_reasoning:
-                last_reasoning = round_reasoning
-
-            reasoning_for_items = round_reasoning or last_reasoning or PLACEHOLDER
-
-            # 组装本轮 assistant message（可能同时包含正文与 tool_calls）。
-            # 只回传本轮新增的正文：content 是跨轮的累积量，整段塞回去会把自己的正文
-            # 反复喂进上下文（下一轮看到的会是「我上一轮已经写了一整篇」）。
-            assistant_msg = {"role": "assistant"}
-            if round_text:
-                assistant_msg["content"] = round_text
-            # Chat Completions 中 assistant 的 reasoning_content 需要回传
-            assistant_msg["reasoning_content"] = reasoning_for_items
-            if calls:
-                assistant_msg["tool_calls"] = [
-                    {"id": c["id"], "type": c["type"], "function": {"name": c["name"], "arguments": c["arguments"]}}
+            rnd = {
+                "reasoning": round_reasoning,
+                "text": round_text,
+                # 没有 id 的调用执行不了（tool 消息无处可指），和以前一样丢弃
+                "calls": [
+                    {"id": c["id"], "name": c["name"], "arguments": c["arguments"]}
                     for c in calls if c["id"]
-                ]
-            messages.append(assistant_msg)
-
-            for call in calls:
-                if not call["id"]:
-                    continue
-                result = await run_tool(call["name"], call["arguments"])
-                yield {"type": "tool", "name": call["name"], "arguments": call["arguments"],
-                       "result": result, "reasoning": reasoning_for_items}
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-
-            if not calls:
+                ],
+            }
+            async for tool_event in _execute_calls(rnd, run_tool):
+                yield tool_event
+            yield _close_round(messages, turn, rnd)
+            if not rnd["calls"]:
                 # 本轮没有任何工具调用 = 正文说完了,回合结束(选项另行请求)
                 if not content:
                     raise RuntimeError(_empty_output_error(
                         f"finish_reason={finish_reason}" if finish_reason else "", streamed=True
                     ))
-                yield {"type": "done", "content": content, "reasoning": reasoning_for_items}
+                yield {"type": "done", "content": content, "reasoning": round_reasoning}
                 return
 
             # 本轮全是工具调用，进入下一轮

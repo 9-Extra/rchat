@@ -870,7 +870,8 @@ def save_state(state: dict) -> None:
 #
 # 只读路径（count_turns）直接用缓存里那份；load_history 返回浅拷贝（list + 每项 dict），
 # 调用方 append / pop / 改顶层键都不会污染缓存——本项目的 history 改动都只动顶层键。
-# 新增改 history 的代码必须保持这个约定：别原地改嵌套的 options / tool_calls 列表。
+# 新增改 history 的代码必须保持这个约定：别原地改嵌套的 options / rounds 列表，也别绕过
+# save_history 直接写文件——那样要等文件时间/长度变化才失效。
 _HISTORY_CACHE: dict[Path, tuple[tuple[int, int], list, int]] = {}
 _HISTORY_CACHE_GUARD = threading.Lock()
 _HISTORY_CACHE_BYTES = 0
@@ -929,7 +930,7 @@ def _history_entries(name: str) -> list:
 
 def load_history(name: str) -> list:
     # 浅拷贝：调用方拿到的是自己的副本，缓存那份始终保持「磁盘上刚解析出来的样子」。
-    # dict 里的嵌套值（options / tool_calls）也是共用的，所以那些列表只能整体替换、不能原地改。
+    # dict 里的嵌套值（options / rounds）也是共用的，所以那些列表只能整体替换、不能原地改。
     return [dict(entry) for entry in _history_entries(name)]
 
 
@@ -1032,81 +1033,123 @@ def apply_user_context(state: dict, entry: dict) -> dict:
     return entry
 
 
-def _build_input_responses(head: list, history: list) -> list:
-    """拼装 Responses API 的 input_items。"""
-    items = [_message_item(sec["role"], sec["content"]) for sec in head]
-    call_n = 0
-    for entry in history:
-        if entry["role"] == "assistant":
-            # 模型的同一轮只产生一个 reasoning 项：同一段思考只在它带来的第一个调用前放一次。
-            # 一轮里调了多次工具时，历史里每个调用都存着那一段思考，逐个回放会把整轮思考重复
-            # 好几遍。
-            prev_reasoning = None
-            for tc in entry.get("tool_calls", []):
-                reasoning = tc.get("reasoning") or " "
-                if reasoning != prev_reasoning:
-                    items.append({
-                        "type": "reasoning",
-                        "content": [{"type": "reasoning_text", "text": reasoning}],
-                    })
-                    prev_reasoning = reasoning
-                call_n += 1
-                items.append({
-                    "type": "function_call",
-                    "call_id": f"call_{call_n}",
-                    "name": tc["name"],
-                    "arguments": tc["arguments"],
-                })
-                items.append({"type": "function_call_output", "call_id": f"call_{call_n}", "output": tc["result"]})
-            # 正文:普通 assistant message
-            if entry.get("content"):
-                items.append(_message_item("assistant", entry["content"]))
-        else:
-            items.append(_message_item("user", _user_text(entry)))
-    return items
+# 空字符串的 reasoning_content 不合法（Responses 的 reasoning_text 也一样），而「这一轮
+# 没思考」又必须占一个位置，统一用单空格占位。模型的真实思考绝不复制到第二个调用前。
+REASONING_PLACEHOLDER = " "
+
+# 一个「回合」(round) 的形状，history 里 assistant 块的 rounds 就是它的序列：
+#   {"reasoning": "这一轮模型产生的思考（可能为空串）",
+#    "text": "这一轮模型说的正文（可能为空串）",
+#    "calls": [{"id": "调用 id", "name": ..., "arguments": ..., "result": ...}, ...]}
+# 最后一个回合一定是收尾轮（calls 为空），它的正文不单独存：整个块的 entry["content"]
+# 是各轮正文的拼接，减去前面几轮的 text 就是收尾轮那段（见 _append_entry）。
+#
+# 为什么按回合存、而不是按调用存：线上工具循环里「一轮 = 一次模型响应」，多个
+# function_call 是同时产出的，而 Responses 要求每个调用前各有一份 reasoning_text。
+# 只有回合边界能同时表达这两件事；按调用存就只能靠「思考文本相等」猜哪些调用属于同一轮，
+# 猜错就会重复回放整段思考（或漏掉必须的那份 reasoning）。
 
 
-def _build_input_chat_completions(head: list, history: list) -> list:
-    """拼装 Chat Completions API 的 messages 列表。"""
-    messages = [{"role": sec["role"], "content": sec["content"]} for sec in head]
-    call_n = 0
-    for entry in history:
-        if entry["role"] == "assistant":
-            entry_reasoning = entry.get("reasoning") or " "
-            # 工具调用：每个 tool_call 独立成 assistant(tool_calls) + tool 消息。这里每条消息都要
-            # 自己带 reasoning_content（assistant 消息的字段，不像 responses 的 reasoning 项是
-            # 独立公用的一份），所以一轮里多个调用会各带一份整轮思考——这是拆分的必然结果。
-            for tc in entry.get("tool_calls", []):
-                call_n += 1
-                messages.append({
-                    "role": "assistant",
-                    "content": "",
-                    "reasoning_content": tc.get("reasoning") or entry_reasoning,
-                    "tool_calls": [{
-                        "id": f"call_{call_n}",
-                        "type": "function",
-                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
-                    }],
-                })
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": f"call_{call_n}",
-                    "content": tc["result"],
-                })
-            # 正文
-            if entry.get("content"):
-                messages.append({
-                    "role": "assistant",
-                    "content": entry["content"],
-                    "reasoning_content": entry_reasoning,
-                })
-        else:
-            messages.append({"role": "user", "content": _user_text(entry)})
-    return messages
+def reply_only_rounds(reasoning: str = "") -> list:
+    """只有收尾轮（没有工具调用）的回合序列：纯正文块与摘要块都是这个形状。"""
+    return [{"reasoning": reasoning, "text": "", "calls": []}]
+
+
+def _reasoning_item(text: str) -> dict:
+    return {"type": "reasoning", "content": [{"type": "reasoning_text", "text": text}]}
+
+
+def append_round(input_items: list, api_type: str, rnd: dict, text: str | None = None) -> None:
+    """把一回合的助手侧内容连同工具结果追加进请求项。
+
+    线上工具循环（llm）和 history 回放（build_input）共用这一份形状，这是前缀缓存的前提：
+    这一轮刚发出去的消息，下一轮从 history 重建时必须逐字相同。Responses 的硬约束是
+    「每个 function_call 前各有一份 reasoning_text」（deepseek-flash 缺了直接 400），
+    所以真实思考放在第一个调用前，其余调用前一律单空格占位。
+
+    text 默认取回合里那一段（模型在这一轮说的话）；回放时如果整块正文被人改过、轮内
+    分布已经不可信，调用方传空串（见 _append_entry）。
+    """
+    calls = rnd.get("calls") or []
+    if not calls:
+        return  # 收尾轮只有正文，见 append_reply
+    reasoning = rnd.get("reasoning") or ""
+    speech = (rnd.get("text") or "") if text is None else text
+    if api_type == "chat_completions":
+        # 一次模型响应 = 一条 assistant 消息（全部 tool_calls 在它上面）+ 每条结果一条 tool
+        # 消息。拆分是必然的，但绝不能给每个调用各复制一份整轮思考。
+        input_items.append({
+            "role": "assistant",
+            "content": speech,
+            "reasoning_content": reasoning if reasoning.strip() else REASONING_PLACEHOLDER,
+            "tool_calls": [
+                {"id": c["id"], "type": "function",
+                 "function": {"name": c["name"], "arguments": c["arguments"]}}
+                for c in calls
+            ],
+        })
+        for c in calls:
+            input_items.append({"role": "tool", "tool_call_id": c["id"], "content": c["result"]})
+        return
+    for i, c in enumerate(calls):
+        # 每个调用前一份 reasoning：第一份放真实思考（有的话），其余用占位
+        reason = reasoning if i == 0 and reasoning.strip() else REASONING_PLACEHOLDER
+        input_items.append(_reasoning_item(reason))
+        if i == 0 and speech:
+            # 这一轮说的话放在它的第一个调用前（模型真实顺序：先说话，后调工具）
+            input_items.append(_message_item("assistant", speech))
+        input_items.append({
+            "type": "function_call",
+            "call_id": c["id"],
+            "name": c["name"],
+            "arguments": c["arguments"],
+        })
+        input_items.append({
+            "type": "function_call_output",
+            "call_id": c["id"],
+            "output": c["result"],
+        })
+
+
+def append_reply(input_items: list, api_type: str, content: str, rnd: dict) -> None:
+    """追加收尾轮的正文。
+
+    生成时它不会发出去（它就是模型的输出）；只在下一轮从 history 回放时出现，所以它的
+    reasoning 用收尾轮自己的那份（没有就占位），不能拿上一轮的思考兜底。
+    """
+    if not content:
+        return
+    if api_type == "chat_completions":
+        reasoning = rnd.get("reasoning") or ""
+        input_items.append({
+            "role": "assistant",
+            "content": content,
+            "reasoning_content": reasoning if reasoning.strip() else REASONING_PLACEHOLDER,
+        })
+        return
+    # Responses 的 reasoning 项只是 function_call 的前置条件，普通正文消息不需要
+    input_items.append(_message_item("assistant", content))
+
+
+def _append_entry(input_items: list, api_type: str, entry: dict) -> None:
+    """回放一块 assistant：按回合拼工具轮，最后拼收尾轮的正文。
+
+    轮内正文只在「整块正文仍以它们开头」时才是可信的（edit_ai 改过正文就对不上了）：
+    对得上就把各轮的 text 放回各自的回合、剩下的那段当收尾轮；对不上则判整块正文都属
+    收尾轮，各轮只回放思考与调用——宁可丢一次轮内排版，也不能把同一段正文喂两遍。
+    """
+    rounds = entry["rounds"]
+    content = entry.get("content") or ""
+    middle = "".join(r.get("text") or "" for r in rounds[:-1])
+    trusted = content.startswith(middle)
+    for rnd in rounds:
+        append_round(input_items, api_type, rnd, text=(rnd.get("text") or "") if trusted else "")
+    reply = content[len(middle):] if trusted else content
+    append_reply(input_items, api_type, reply, rounds[-1] if rounds else {})
 
 
 def build_input(state: dict, history: list, turn: TurnConfig) -> list:
-    """拼装发送给模型的完整输入：state["head"]（会话开头）+ history（原样回放）。
+    """拼装发送给模型的完整输入：state["head"]（会话开头）+ history（按回合回放）。
 
     这里不再有任何宏渲染：开头的宏在会话开始时渲一次存进 state["head"]，用户输入的
     <preset_user_input> 在块创建时渲一次存进 entry["context"]。所以同一份上下文每次
@@ -1114,19 +1157,28 @@ def build_input(state: dict, history: list, turn: TurnConfig) -> list:
 
     turn 只用来选 api_type，保证「上下文形状」与「请求形状」一致。
     """
+    api_type = turn.endpoint.api_type
     head = state.get("head")
-    if turn.endpoint.api_type == "chat_completions":
-        return _build_input_chat_completions(head, history)
-    return _build_input_responses(head, history)
+    if api_type == "chat_completions":
+        items = [{"role": sec["role"], "content": sec["content"]} for sec in head]
+    else:
+        items = [_message_item(sec["role"], sec["content"]) for sec in head]
+    for entry in history:
+        if entry["role"] == "assistant":
+            _append_entry(items, api_type, entry)
+        elif api_type == "chat_completions":
+            items.append({"role": "user", "content": _user_text(entry)})
+        else:
+            items.append(_message_item("user", _user_text(entry)))
+    return items
 
 
-def build_options_input(state: dict, history: list, content: str, tool_calls: list,
-                        reasoning: str, turn: TurnConfig) -> list:
+def build_options_input(state: dict, history: list, entry: dict, turn: TurnConfig) -> list:
     """拼装「选项请求」的输入：正文请求的输入 + 本轮的助手回复 + 预设的选项指令。
 
-    history 是不含本轮的那段历史，本轮回复按 content/tool_calls/reasoning 现场拼出来，
-    于是这次请求的输入就是正文请求输入的严格续写：端点侧的前缀缓存能整段命中（实测约 96%），
-    每轮只多付末尾那几十个 token。
+    history 是不含本轮的那段历史，本轮回复就是即将落盘的那一块（content + rounds）。
+    直接用它拼，等于让选项请求成为正文请求的严格续写：正文循环最后一次请求的前缀能整段
+    命中，每轮只多付末尾那条回复加几十个 token。
 
     选项指令来自预设的 <preset_options> 块（宏按本会话的角色卡渲染）；未定义时回退到
     OPTIONS_INSTRUCTION。它作为最后一条 user 消息追加，所以换指令只影响末尾、不碰前缀。
@@ -1134,12 +1186,6 @@ def build_options_input(state: dict, history: list, content: str, tool_calls: li
     必须与正文请求共用同一份 config（同 model / 同 tools / 同 thinking 配置、不加
     response_format），否则前缀整体失配——这是硬约束，不是优化。
     """
-    entry = {
-        "role": "assistant",
-        "content": content,
-        "reasoning": reasoning,
-        "tool_calls": tool_calls,
-    }
     items = list(build_input(state, history + [entry], turn))
     preset = load_presets()[state["preset"]]
     card = load_cards()[state["card"]]

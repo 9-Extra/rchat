@@ -768,20 +768,35 @@ async def _tail(gen: dict):
             yield ": ping\n\n"
 
 
-def _persist(name, history, mode, user_input, draft, content, options, reasoning,
-             tool_calls, error=None, options_error=None, options_raw=None, interrupted=None,
-             images=None):
+def _persist(name, history, mode, user_input, draft, content, options, rounds,
+             tail_reasoning="", error=None, options_error=None, options_raw=None,
+             interrupted=None, images=None):
     """把本轮结果落盘。
 
     用户块不在这里追加：_prepare 开局时就把它写进 history 了（这样进程被 kill 也不丢
     用户输入），这里只补上助手那一块。图片快照由调用方在落盘前生成并传进来，
     正文原文保持模型原话，块上只挂 ref -> 不可变快照的映射（见 app.media）。
+
+    rounds 是模型这一轮真实产出的回合序列（每轮一段思考 + 带结果的工具调用），最后补一个
+    calls 为空的收尾轮——它的正文就是 content。上下文回放直接照它拼，不靠猜哪些调用同轮。
     """
+    # 回合是共享引用：先拷贝，免得落盘后的 entry 和调用方手里的 list 互相改
+    rounds = [{**r, "calls": [dict(c) for c in r.get("calls") or []]} for r in rounds]
+    if not rounds or rounds[-1]["calls"]:
+        # 收尾轮没跑到（被打断/出错）：正文就是 content，思考是最后那段没跑完的
+        rounds.append({"reasoning": tail_reasoning, "text": "", "calls": []})
+    # 收尾轮的正文不在回合里另存一份（entry.content 就是它）；中间几轮的文字必须是
+    # content 的前缀才对得上，对不上（理论上不该发生）就整块都算收尾轮，别再分发。
+    rounds[-1]["text"] = ""
+    middle = "".join(r.get("text") or "" for r in rounds[:-1])
+    if not content.startswith(middle):
+        for r in rounds:
+            r["text"] = ""
     entry = {
         "role": "assistant",
         "content": content,
         "options": options,
-        "reasoning": reasoning,
+        "rounds": rounds,
     }
     if images:
         entry["images"] = images
@@ -798,9 +813,6 @@ def _persist(name, history, mode, user_input, draft, content, options, reasoning
     # 与 error/options_error 一样只供前端显示,build_input 回放忽略,不进模型上下文。
     if interrupted:
         entry["interrupted"] = interrupted
-    # 本轮的 world_run/read_file 调用,重放上下文时用
-    if tool_calls:
-        entry["tool_calls"] = tool_calls
     history.append(entry)
     core.save_history(name, history)
     return entry
@@ -885,6 +897,18 @@ def _prepare(name: str, mode: str, user_input: str | None) -> dict:
     }
 
 
+def _close_partial_round(rounds: list, pending_calls: list, tail_reasoning: str) -> str:
+    """把「已执行、但整轮没跑完」的调用补成一个回合，返回新的 tail_reasoning。
+
+    被打断/出错时用：这些调用已经改了世界状态，历史里不能没有它们（否则叙事和状态对不上）。
+    """
+    if not pending_calls:
+        return tail_reasoning
+    # 这一轮说的话还没跑完，已经算进 content（回放时归到收尾轮），回合里不另存
+    rounds.append({"reasoning": tail_reasoning, "text": "", "calls": list(pending_calls)})
+    return ""
+
+
 async def _run(gen: dict, prep: dict) -> None:
     """本轮生成的生产者：事件写进 gen["events"]，结束时（被打断/出错时亦然）落盘。"""
     name = prep["name"]
@@ -892,9 +916,10 @@ async def _run(gen: dict, prep: dict) -> None:
     user_input = prep["user_input"]
     draft = prep["draft"]
     history = prep["history"]
-    tool_calls = []
+    rounds = []  # 本轮跑完的回合（该轮的思考 + 带结果的调用），落盘进 entry["rounds"]
+    pending_calls = []  # 当前这轮已执行、但整轮还没跑完的调用（打断/出错时要落盘）
     partial_content = ""
-    # 当前未完成轮(自上次工具事件后)累积的思维链;打断落盘时作为最后一轮的 reasoning
+    # 当前未完成轮（还没跑成回合）累积的思维链；打断/出错落盘时作为收尾轮的 reasoning
     tail_reasoning = ""
     streaming_started = False
     acquired = False
@@ -913,21 +938,28 @@ async def _run(gen: dict, prep: dict) -> None:
         async def run_tool(tool_name, arguments):
             return await tools.execute_tool(name, tool_name, arguments)
         async for event in stream_body(prep["input_items"], prep["turn"], run_tool):
-            if event["type"] == "done":
+            kind = event["type"]
+            if kind == "round":
+                # 回合记录只用于落盘（结果已经随 tool 事件发给前端了），不进 SSE
+                rounds.append(event["round"])
+                pending_calls = []
+                tail_reasoning = ""
+                continue
+            if kind == "done":
                 done = event
-            elif event["type"] == "content":
+            elif kind == "content":
                 partial_content += event["delta"]
-            elif event["type"] == "reasoning":
+            elif kind == "reasoning":
                 tail_reasoning += event["delta"]
-            elif event["type"] == "tool":
-                tool_calls.append({
+            elif kind == "tool":
+                # 这一轮还没跑完（批次里后一个调用可能失败/被打断）：先记下来，
+                # 万一落盘时拿到的是半截结果，这些已执行调用不能丢。
+                pending_calls.append({
+                    "id": event["id"],
                     "name": event["name"],
                     "arguments": event["arguments"],
                     "result": event["result"],
-                    # 产生该调用的那一轮思维链,重放时放在它的 function_call 前
-                    "reasoning": event.get("reasoning", ""),
                 })
-                tail_reasoning = ""
             _emit(gen, event)
         if done is None:
             raise RuntimeError("API 未返回完整结果")
@@ -939,8 +971,9 @@ async def _run(gen: dict, prep: dict) -> None:
             _emit(gen, {"type": "options_start"})
             try:
                 options_input = core.build_options_input(
-                    prep["state"], history, done["content"], tool_calls,
-                    done.get("reasoning", ""), prep["turn"],
+                    prep["state"], history,
+                    {"role": "assistant", "content": done["content"], "rounds": rounds},
+                    prep["turn"],
                 )
                 options, options_error, options_raw = await generate_options(
                     options_input, prep["turn"]
@@ -962,8 +995,7 @@ async def _run(gen: dict, prep: dict) -> None:
             draft,
             done["content"],
             options,
-            done.get("reasoning", ""),
-            tool_calls,
+            rounds,
             options_error=options_error,
             options_raw=options_raw,
             images=await media.snapshot(name, done["content"] or ""),
@@ -976,6 +1008,7 @@ async def _run(gen: dict, prep: dict) -> None:
         # 用户打断：半截输出落盘，由用户手动回滚、修改或就地重试
         if streaming_started:
             interrupted_content = partial_content or "（输出已被打断）"
+            tail_reasoning = _close_partial_round(rounds, pending_calls, tail_reasoning)
             entry = _persist(
                 name,
                 history,
@@ -984,8 +1017,8 @@ async def _run(gen: dict, prep: dict) -> None:
                 draft,
                 interrupted_content,
                 [],
-                tail_reasoning,
-                tool_calls,
+                rounds,
+                tail_reasoning=tail_reasoning,
                 # 选项阶段被打断时正文已完整落盘，只是选项没拿到；正文阶段则是半截。
                 interrupted="options" if options_started else "body",
                 images=await media.snapshot(name, interrupted_content),
@@ -1011,6 +1044,7 @@ async def _run(gen: dict, prep: dict) -> None:
         _set_session_error(name, str(e))
         if streaming_started:
             failed_content = partial_content or "（生成失败，无正文输出）"
+            tail_reasoning = _close_partial_round(rounds, pending_calls, tail_reasoning)
             entry = _persist(
                 name,
                 history,
@@ -1019,8 +1053,8 @@ async def _run(gen: dict, prep: dict) -> None:
                 draft,
                 failed_content,
                 [],
-                tail_reasoning,
-                tool_calls,
+                rounds,
+                tail_reasoning=tail_reasoning,
                 error=str(e),
                 images=await media.snapshot(name, failed_content),
             )
@@ -1055,9 +1089,8 @@ def _prepare_options(name: str) -> dict:
         "input_items": core.build_options_input(
             state,
             history[:-1],
-            entry.get("content", ""),
-            entry.get("tool_calls", []),
-            entry.get("reasoning", ""),
+            # 落盘的那一块原样回拼：正文循环拼过什么，选项请求的前缀就是什么
+            entry,
             turn,
         ),
     }
@@ -1282,6 +1315,8 @@ def _summary_entry(text: str, dump: str, archive: str, dropped: int,
         "role": "assistant",
         "content": content,
         "options": options,
+        # 摘要块没有工具调用：一个只有收尾轮的回合序列，回放时就是一条普通 assistant 消息
+        "rounds": core.reply_only_rounds(),
         "compacted": True,
         "compacted_at": time.time(),
         # 被摘要替换掉的 history 条数，仅用于展示
@@ -1333,7 +1368,10 @@ async def _run_compact(gen: dict, prep: dict) -> None:
             try:
                 options, options_error, options_raw = await generate_options(
                     core.build_options_input(
-                        prep["state"], [], summary_text, [], "", prep["turn"]
+                        prep["state"], [],
+                        {"role": "assistant", "content": summary_text,
+                         "rounds": core.reply_only_rounds()},
+                        prep["turn"],
                     ),
                     prep["turn"],
                 )

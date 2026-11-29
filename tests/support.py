@@ -82,8 +82,8 @@ def make_turn(api_type: str = "chat_completions", **overrides) -> config.TurnCon
 class FakeLLM:
     """假的模型输出：按分片流式吐正文，可选先来一次 world_run 工具调用。
 
-    契约与 app/llm.py 的 stream_body 一致：yield reasoning/content/tool 事件，
-    最后 yield 一个 done（带完整 content 与 reasoning）。
+    契约与 app/llm.py 的 stream_body 一致：yield reasoning/content/tool 事件，每跑完一轮
+    yield 一个 round（带该轮的思考与调用结果），最后 yield 一个 done。
     """
 
     def __init__(self, chunks=("你好", "，这是假模型的正文。"), reasoning=("想一下。",),
@@ -107,13 +107,19 @@ class FakeLLM:
             program = self.tool_programs.pop(0)
             args = json.dumps({"program": program})
             result = await run_tool("world_run", args)
-            yield {"type": "tool", "name": "world_run", "arguments": args,
+            yield {"type": "tool", "id": "call_fake", "name": "world_run", "arguments": args,
                    "result": result, "reasoning": "".join(self.reasoning)}
+            yield {"type": "round", "round": {
+                "reasoning": "".join(self.reasoning),
+                "calls": [{"id": "call_fake", "name": "world_run", "arguments": args,
+                           "result": result}],
+            }}
         content = ""
         for piece in self.chunks:
             await asyncio.sleep(self.delay)
             content += piece
             yield {"type": "content", "delta": piece}
+        yield {"type": "round", "round": {"reasoning": "", "calls": []}}
         yield {"type": "done", "content": content, "reasoning": "".join(self.reasoning)}
 
 

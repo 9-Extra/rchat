@@ -13,11 +13,13 @@ class InterruptMarkerTest(AppTestCase):
 
         server._persist(
             key, core.load_history(key), "chat", "一句", None,
-            "正文被打断", [], "", [], interrupted="body",
+            "正文被打断", [], core.reply_only_rounds(), interrupted="body",
         )
         entry = core.load_history(key)[-1]
         self.assertEqual(entry["interrupted"], "body")
         self.assertNotIn("error", entry)
+        # 收尾轮由 _persist 补：正文就是 content，没有工具调用
+        self.assertEqual(entry["rounds"], [{"reasoning": "", "text": "", "calls": []}])
 
     async def test_interrupted_not_in_model_context(self):
         await self.new_session("s1")
@@ -29,6 +31,7 @@ class InterruptMarkerTest(AppTestCase):
         self.write_history(None, history)
 
         state = core.load_state(key)
+        core.ensure_head(state)   # 开头只在会话开始时渲一次，正常路径由 _prepare 负责
         turn = core.build_turn(state)
         items = core.build_input(
             state, history[:-1] + [{"role": "user", "content": "下一句"}], turn
@@ -44,7 +47,7 @@ class InterruptMarkerTest(AppTestCase):
         self.write_history(None, [{"role": "user", "content": "上一句"}])
         server._persist(
             key, core.load_history(key), "chat", "一句", None,
-            "正文是完整的", [], "", [], interrupted="options",
+            "正文是完整的", [], core.reply_only_rounds(), interrupted="options",
         )
         self.assertEqual(core.load_history(key)[-1]["interrupted"], "options")
 

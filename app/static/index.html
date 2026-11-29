@@ -954,18 +954,15 @@ function toolDetailsHTML(tc) {
     `<div class="tc-label">结果</div><div class="tc">${esc(tc.result || '')}</div></details>`;
 }
 
-// 历史 AI 块的思考/工具调用部分:按回合内真实顺序交替(思考→工具→思考→…);
-// 同一轮多个调用共享一段思考,只显示一次;占位/空思考不显示
+// 历史 AI 块的回合序列（rounds）：每轮一段思考 + 该轮的调用，按顺序交替
 function aiMiddleHTML(e) {
   const thinking = r => `<details class="thinking"><summary>思考</summary><div>${esc(r)}</div></details>`;
   let html = '', lastReasoning = null;
-  for (const tc of e.tool_calls || []) {
-    const r = (tc.reasoning || '').trim();
-    if (r && r !== lastReasoning) { html += thinking(tc.reasoning); lastReasoning = r; }
-    html += toolDetailsHTML(tc);
+  for (const rnd of e.rounds || []) {
+    const r = (rnd.reasoning || '').trim();
+    if (r && r !== lastReasoning) { html += thinking(rnd.reasoning); lastReasoning = r; }
+    for (const tc of rnd.calls || []) html += toolDetailsHTML(tc);
   }
-  const r = (e.reasoning || '').trim();
-  if (r && r !== lastReasoning) html += thinking(e.reasoning);
   return html;
 }
 

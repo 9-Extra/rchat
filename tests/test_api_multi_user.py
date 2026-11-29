@@ -323,7 +323,7 @@ class TurnFlowTest(AppTestCase):
         self.assertIn("hp", tools_used[0]["result"])
 
         entry = (await self.get_session())["history"][0]
-        self.assertEqual(entry["tool_calls"][0]["name"], "world_run")
+        self.assertEqual(entry["rounds"][0]["calls"][0]["name"], "world_run")
         # 世界状态落盘了
         self.assertEqual(core.load_state(self.key(None))["chat_id"],
                          (await self.get_session())["chat_id"])

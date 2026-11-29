@@ -96,8 +96,10 @@ class PresetOptionsInstructionTest(unittest.TestCase):
             "options_instruction": "请给 {{user_setting}} 选项\n- 甲\n- 乙",
         }
         card = {"id": "c", "setting": "世界", "user_setting": "勇者", "beginnings": []}
-        state = {"preset": "p", "card": "c", "opening_input": ""}
+        state = {"preset": "p", "card": "c", "opening_input": "", "head": []}
         expected = "请给 勇者 选项\n- 甲\n- 乙"
+        reply = {"role": "assistant", "content": "正文",
+                 "rounds": [{"reasoning": "思考", "calls": []}]}
         for api_type in ("chat_completions", "responses"):
             with self.subTest(api_type=api_type):
                 with (
@@ -105,7 +107,7 @@ class PresetOptionsInstructionTest(unittest.TestCase):
                     mock.patch.object(core, "load_cards", return_value={"c": card}),
                 ):
                     items = core.build_options_input(
-                        state, [], "正文", [], "思考", tests.support.make_turn(api_type)
+                        state, [], reply, tests.support.make_turn(api_type)
                     )
                 self.assertEqual(items[-2]["role"], "assistant")
                 if api_type == "chat_completions":
@@ -123,13 +125,16 @@ class PresetOptionsInstructionTest(unittest.TestCase):
     def test_build_options_input_uses_default_when_missing(self):
         preset = {"id": "p", "sections": []}  # 没有 options_instruction
         card = {"id": "c", "setting": "世界", "user_setting": "勇者", "beginnings": []}
-        state = {"preset": "p", "card": "c", "opening_input": ""}
+        state = {"preset": "p", "card": "c", "opening_input": "", "head": []}
         with (
             mock.patch.object(core, "load_presets", return_value={"p": preset}),
             mock.patch.object(core, "load_cards", return_value={"c": card}),
         ):
             items = core.build_options_input(
-                state, [], "正文", [], "思考", tests.support.make_turn("chat_completions")
+                state, [],
+                {"role": "assistant", "content": "正文",
+                 "rounds": [{"reasoning": "思考", "calls": []}]},
+                tests.support.make_turn("chat_completions"),
             )
         self.assertEqual(items[-1], {"role": "user", "content": core.OPTIONS_INSTRUCTION})
 

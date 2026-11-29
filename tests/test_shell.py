@@ -195,8 +195,14 @@ class ShellCallingLLM:
         self.inputs.append(copy.deepcopy(input_items))
         arguments = json.dumps({"command": self.command})
         result = await run_tool("shell", arguments)
-        yield {"type": "tool", "name": "shell", "arguments": arguments,
+        yield {"type": "tool", "id": "call_shell", "name": "shell", "arguments": arguments,
                "result": result, "reasoning": ""}
+        yield {"type": "round", "round": {
+            "reasoning": "",
+            "calls": [{"id": "call_shell", "name": "shell", "arguments": arguments,
+                       "result": result}],
+        }}
+        yield {"type": "round", "round": {"reasoning": "", "calls": []}}
         yield {"type": "done", "content": "执行完了。", "reasoning": ""}
 
 
