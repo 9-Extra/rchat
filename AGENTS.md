@@ -29,9 +29,11 @@
 | `app/llm.py` | 正文工具循环与选项请求，两种 `api_type` 的实现（请求/响应都是普通 dict） |
 | `app/llm_transport.py` | 手写 HTTP + SSE 传输层：URL 拼装、重试、流内错误、把 `data:` 解成 dict |
 | `app/server.py` | 端点、SSE 转发、会话锁与并发槽位、鉴权中间件 |
-| `app/tools.py` | 工具分发；文件工具、bash、联网工具 |
+| `app/tools.py` | 工具分发；文件工具、联网工具 |
+| `app/shell.py` | shell 解释器探测、环境描述（`describe`）、命令执行与进程树清理 |
 | `app/world.py` | world_run 的持久 exec 命名空间、快照（含压缩后的平移）、PTC 绑定 |
 | `app/auth.py` | 账号校验、登录态、登录限速 |
+| `app/text.py` | 纯文本小工具：`truncate_middle`（工具输出统一截断） |
 | `app/static/index.html` | 全部前端 |
 | `preset/` `games/` | 预设与角色卡；`GM-safe.md` / `GM-ptc.md` 是可提交示例 |
 | `deploy/` | systemd / Caddy / nginx / TLS，运维看 `deploy/README.md` |
@@ -48,6 +50,8 @@
 - 一切落盘走 `core._atomic_write_text`（同目录临时名 + `os.replace` + 每路径进程内锁）。不用它的后果是实测过的：同步端点跑在线程池里，两人同时写同一文件，每 1000 次约 39 次失败（Linux `FileNotFoundError`、Windows `WinError 32`）。
 - `history.jsonl` 有进程内解析缓存（`core._HISTORY_CACHE`，按 `mtime_ns + size` 认文件）。读一律走 `load_history`：它返回**浅拷贝**（list + 每项 dict），调用方可以 append / pop / 改顶层键；写必须走 `save_history`，它写后立即失效。别原地改嵌套的 `options` / `tool_calls` 列表，也别绕过 `save_history` 直接写文件——那样要等文件时间/长度变化才失效。缓存有 32 MiB 总量、16 MiB 单文件上限，超了按插入顺序淘汰或干脆不缓存；`count_turns` 走只读视图，不再拷贝。
 - 用户输入在 `_prepare` 时就落盘，助手块由 `_persist` 补。不要合并成「一轮结束才写」——进程被 kill 会丢用户刚打的那句话。
+- `shell` 的解释器/版本/工作目录**只**通过预设宏 `{{shell_environment}}` 进入上下文（`shell.describe`，一行 `<shell_environment ... cwd="..." />`）。它由预设作者写进开头的 section，**整个会话只在开头渲染一次**（存进 `state.head`）：之后换解释器、改 `shell.path` 都不会改已开始的会话，要换新环境就重开会话。工具结果里只回 `<exit_code>` / `<output>`，不再重述解释器与 cwd。**不要再加回「实时环境通知」**：那套要往用户块 / 工具结果上挂元数据、按有效历史比较、压缩回滚后重判，牵连面比它解决的问题大得多。
+- **上下文里没有「每次请求重渲的宏」**：`<preset_section>` 在会话开始时由 `core.ensure_head` 渲染一次，结果存 `state.head`（`[{role, content}]`），失效键 `state.head_key` 只看预设/角色卡文件签名、`opening_input`、`shell.path`；`build_input` 只读 `state.head` + history，不再碰 preset/card。`<preset_user_input>` 在用户块创建时渲一次，结果存 `entry.context`；`entry.content` 始终是玩家原文（前端显示、回滚、编辑都用它）。改 history 的代码别动这两个字段，重掷直接复用已存块。
 - AI 图片：`images` 是**生成时冻结**的块级 ref→asset 映射；`edit_ai` 只改 `content`/`options`，**不重新快照**。前端把本地 image token 改写成 `/api/sessions/{name}/turns/{index}/image?ref=...`，后端只查该块 `images`，命中 302 到 immutable asset，查不到或 `error` 返回带 ref 路径的固定错误 SVG，绝不读文件。图片语法只认 `![alt](<path>)`；前端 marked token 与后端 `_IMAGE_RE` 必须对 ref 认定一致，别再给裸空格加兜底。
 - 末尾是 user 块 = 可恢复状态（上一轮没写出来），前端据此把发送按钮变成「继续」并走 `/regenerate`。
 - **玩家的第一句就是「开局」**：新会话不带开局，前端把角色卡的 `<game_beginning>` 全文列成候选（`GET /api/sessions/{name}` 在 history 为空且没有开场输入时附 `card_beginnings`），点「立即开始」或「加入输入框」后作为输入发送。发送时存进 `state.opening_input`，由预设 section 的 `{{user_input}}` 渲染；它不落 history，所以首轮落盘后 history 以 assistant 块开头（和 `/start` 同形，`compact_cut` 已处理）。前端单独画「开场输入」块（可改，走 `POST /api/sessions/{name}/opening_input`），改它等于改前缀。**这是对话内容里唯一不进 history 的一块；再想加类似的 macro 前先问「能不能只靠 history 表达」。** 宏只有 `{{user_input}}`，没有 `{{game_beginning}}`：后者只是角色卡里的候选文本标签。
@@ -61,6 +65,7 @@
 
 ### 工具与世界状态
 - 工具失败一律**以错误文本返回给模型**，不抛异常中断本轮（参数不合法、工具未启用、配置缺失都如此）。
+- 工具输出超长一律走 `app.text.truncate_middle`：保留头尾各一半，中间写明「省略 N 字符 / 共 M 字符」。不要再用「只保留开头」的截法——命令输出、网页正文、日志的结论与报错通常在末尾。新增上限时直接把原文交给它，别自己切片。
 - `world_run` 无超时保护：必须经 `asyncio.to_thread` 执行；取消时用 `asyncio.shield` + `wait_for(WORLD_RUN_CANCEL_GRACE)` 等它跑完再抛。线程杀不掉，抢先取消会让 `abort_turn` / `commit_turn` 和还在改 `state` 的线程撞车。
 - PTC 绑定函数是**同步**的（在模型代码里直接调用）。绑定名是保留名，模型的顶层 def / 全大写常量不能覆盖；切预设时由 `_reconcile_bindings` 原地替换并保留 state 与函数定义。
 - 取某长度的世界快照必须用 `world._snapshot_at` 回退到「不晚于它的最近一条」。直接 `snapshots.get(str(n))` 会让开局前 / 未碰过 world 的轮次静默拿到最新状态，回滚失效。
@@ -96,20 +101,21 @@
 | 页面上冒出假选项按钮 | 解析器只认行首 `-` / `*` / `•` / `·` 或编号，前言后记代码围栏一律丢弃，**不做宽松兜底**。失败会重发一次，仍失败则记 `options_error` + `options_raw`，正文照常落盘。 |
 | 新建会话后前端找不到它 | 裸会话名里带 `/` 会被当成作用域前缀，会话落进 `sessions/<前半截>/`。归一化只在 `create_session`。 |
 | 旧会话指向了另一个模型 | 端点身份 = `endpoints` **列表下标**，重排列表就会改掉所有旧会话的指向。 |
-| Windows 上 bash 工具每条命令都卡满 60s | `shutil.which("bash")` 会优先命中 `%LOCALAPPDATA%\Microsoft\WindowsApps\bash.exe`——0 字节的 WSL 启动器，`-c` 直接挂住。`_shell()` 必须跳过它、优先探测 Git Bash 的安装目录，并实际跑一条短命令确认能出结果。 |
-| bash 超时后要等很久才返回 | 只杀 bash 会留下攥着管道写端的孙进程，`communicate()` 要等它们退出（实测 1s 超时实际 5s）。超时要用 `taskkill /T` / `killpg` 杀整棵树，再 `communicate(timeout=...)` 收尾。 |
-| Linux 上 bash 超时报 `TypeError: can't concat str to bytes` | `TimeoutExpired.stdout/stderr` 即使 `text=True` 也是 bytes（CPython 在 `_check_timeout` 里用 `b''.join` 构造异常）；Windows 上读线程没跑完、拿到的是 None，所以本地不暴露。超时路径统一走 `_timeout_text` 解码再拼。 |
+| 模型不知道解释器是 pwsh 还是 bash | 预设没在开头的 section 里写 `{{shell_environment}}`。工具结果只回 exit_code/output，事后不会补解释器与工作目录；要让它第一次就拼对语法，得写进预设。 |
+| 会话中途换了解释器但模型还用旧语法 | 开头宏只在会话开始时取一次（`state.head` 冻结），换了解释器不影响已开始的会话；按 UB 处理，要换就重开会话。 |
+| shell 超时后要等很久才返回 | 只杀解释器会留下攥着管道写端的孙进程，`communicate()` 要等它们退出（实测 1s 超时实际 5s）。超时要用 `taskkill /T` / `killpg` 杀整棵树，再 `communicate(timeout=...)` 收尾。 |
+| Linux 上 shell 超时报 `TypeError: can't concat str to bytes` | `TimeoutExpired.stdout/stderr` 即使 `text=True` 也是 bytes（CPython 在 `_check_timeout` 里用 `b''.join` 构造异常）；Windows 上读线程没跑完、拿到的是 None，所以本地不暴露。超时路径统一走 `_timeout_text` 解码再拼。 |
 | 模型跑 `cat` 或交互式命令时挂到超时 | `Popen` 继承服务进程的 stdin 会一直等输入；必须 `stdin=DEVNULL`，让这类命令立刻 EOF。 |
 
 ## 预设 / 角色卡 / 选项（作者契约）
 
 - 代码只处理三类标记：`<preset_section role="system|user|assistant">`、`<preset_user_input>`、`<preset_options>`。其它 XML 标签都是预设的**内部文本**，原样发给模型。不要给新标记加语义，除非确实要改协议。
-- `{{...}}` 按 Python 表达式 eval（`core.render_template`）。固定宏 `game_setting` / `user_setting` / `user_input`，环境里另有 `random` / `time` / `math` / `datetime`。`user_input` 在预设正文（section / `<preset_options>`）里是**开场输入**（`state.opening_input`，没发过就是空串，每轮一样）；`<preset_user_input>` 块里的同名变量是**本次**输入，渲染模板时覆盖它。**没有 `game_beginning` 宏了**：角色卡的 `<game_beginning>` 只是前端「选择开局」的候选文本，进入上下文靠 `user_input`。严格模式：未知变量或求值出错直接 ValueError，不静默兜底。预设是本机可信文件，不是安全边界。
+- `{{...}}` 按 Python 表达式 eval（`core.render_template`）。固定宏 `game_setting` / `user_setting` / `user_input` / `shell_environment`，环境里另有 `random` / `time` / `math` / `datetime`。`shell_environment` 是解释器与工作目录的一行快照（`shell.describe`，如 `<shell_environment platform="win32" available="true" name="pwsh" version="7.5.2" syntax="powershell" cwd="...\games\久远之旅" />`；cwd 就是角色卡文件所在目录），要写进开头的 section 才能影响模型第一次拼命令；它随开头快照整个会话只取一次，中途换解释器不会变。`user_input` 在预设正文（section / `<preset_options>`）里是**开场输入**（`state.opening_input`，没发过就是空串；改它会重渲开头）；`<preset_user_input>` 块里的同名变量是**本次**输入，渲染一次后存进 user 块的 `context`，回放/重掷不再重渲。**没有 `game_beginning` 宏了**：角色卡的 `<game_beginning>` 只是前端「选择开局」的候选文本，进入上下文靠 `user_input`。严格模式：未知变量或求值出错直接 ValueError，不静默兜底。预设是本机可信文件，不是安全边界。
 - `<preset_options>` 是选项请求的**完整指令**，格式要求必须由预设作者自己写清：一行一条、行首 `- `（半角短横线）、无合适选项只输出单独一行「无」、不要前言 / 后记 / 代码围栏 / JSON。代码不会在块外再补任何格式要求。块要放在 `preset_section` 外，多个块取第一个；未定义时回退 `core.OPTIONS_INSTRUCTION`。
 - 预设 frontmatter 的 `tools` 是白名单：顺序即 schema 顺序，未写默认 `world_run` + `read_file`，未知名字（含历史的 `respond`）直接 ValueError。`ptc: true` 时 schema 只剩 `world_run`，其余工具降级为程序内同步绑定。
 
 ## 安全与部署
 
-- 工具能做的事 = 服务进程能做的事（`world_run` 执行任意 Python、`bash` 执行任意 shell、文件工具收绝对路径）。**账号只发给可信的人**。
+- 工具能做的事 = 服务进程能做的事（`world_run` 执行任意 Python、`shell` 执行任意 shell 命令、文件工具收绝对路径）。**账号只发给可信的人**。
 - `config.yaml` 含 API key 与明文密码，`chmod 600`。服务器上 `--host 127.0.0.1` 只让反代访问（uvicorn 已开 `proxy_headers`）。
 - 部署件与运维步骤在 `deploy/`。

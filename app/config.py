@@ -298,6 +298,25 @@ def parse_images(raw) -> ImageSettings:
     return ImageSettings(max_bytes=size)
 
 
+# ---------- shell ----------
+
+
+@dataclass(frozen=True, slots=True)
+class ShellSettings:
+    path: str | None = None
+
+
+def parse_shell(raw) -> ShellSettings:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"config.yaml 的 shell 不是映射: {raw!r}")
+    path = raw.get("path")
+    if path is not None and (not isinstance(path, str) or not path.strip()):
+        raise ValueError("config.yaml 的 shell.path 必须是非空字符串")
+    return ShellSettings(path=path.strip() if path else None)
+
+
 # ---------- 静态配置 ----------
 
 
@@ -315,6 +334,7 @@ class Settings:
     auth: AuthSettings = field(default_factory=lambda: AuthSettings(False, {}, DEFAULT_SESSION_TTL_DAYS * 86400, False))
     server: ServerSettings = field(default_factory=ServerSettings)
     images: ImageSettings = field(default_factory=ImageSettings)
+    shell: ShellSettings = field(default_factory=ShellSettings)
     # web_tools 段的原始映射：None = 没写这一段（不算错）。校验推迟到真正要用的地方
     web_tools_raw: Mapping | None = None
 
@@ -380,6 +400,7 @@ class Settings:
             auth=parse_auth(raw.get("auth")),
             server=parse_server(raw.get("server")),
             images=parse_images(raw.get("images")),
+            shell=parse_shell(raw.get("shell")),
             web_tools_raw=web_tools_raw,
         )
 

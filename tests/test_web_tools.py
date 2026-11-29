@@ -129,11 +129,14 @@ class WebFetchTest(unittest.TestCase):
         self.assertIn("<title>标题</title>", text)
         self.assertIn("# 正文", text)
 
-    def test_long_content_is_truncated(self):
-        with mock.patch.object(tools, "_web_api", return_value={"title": "", "content": "正文" * 20000}):
+    def test_long_content_keeps_head_and_tail(self):
+        content = "开头部分" * 1000 + "中间填充" * 6000 + "结尾部分" * 1000
+        with mock.patch.object(tools, "_web_api", return_value={"title": "", "content": content}):
             text = tools.web_fetch("https://example.com/a")
-        self.assertIn("已截断", text)
-        self.assertLess(len(text), tools.WEB_FETCH_MAX_CHARS + 200)
+        self.assertIn("开头部分", text)
+        self.assertIn("结尾部分", text, "末尾的结论不能因为截断丢掉")
+        self.assertIn(f"省略 {len(content) - tools.WEB_FETCH_MAX_CHARS} 字符", text)
+        self.assertLess(len(text), tools.WEB_FETCH_MAX_CHARS + 300)
 
     def test_url_validation(self):
         for bad in ("", "ftp://example.com/a", "https:///a", "https://user:pw@example.com/a"):

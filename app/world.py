@@ -1,7 +1,7 @@
 """world_run 的持久 Python 执行环境（移植自 AIRP 预设的 node:vm 版）。
 
 每个会话一个 exec 命名空间：预置全局对象 state（dict）与 print，以及工具绑定
-（read_file/write_file/edit_file/bash，启用哪些由会话预设 frontmatter 的 tools 白名单
+（read_file/write_file/edit_file/shell，启用哪些由会话预设 frontmatter 的 tools 白名单
 决定，见 core.preset_tools，工具结果进当次日志）。绑定是命名空间内的普通函数，不是工具；
 预设可在会话中途切换，启用的工具集变化时按 _reconcile_bindings 原地重建命名空间。
 持久化到 sessions/<name>/world/：
@@ -28,6 +28,7 @@ import re
 from pathlib import Path
 
 from app.core import _atomic_write_text, _session_dir, load_history
+from app.text import truncate_middle
 
 logger = logging.getLogger("airp.world")
 
@@ -137,7 +138,7 @@ def _push_log(rt, text, line_cap=LOG_LINE_CAP):
             logs.append("（日志过多，后续输出已省略）")
         return
     if line_cap is not None and len(text) > line_cap:
-        text = text[:line_cap] + "…（截断）"
+        text = truncate_middle(text, line_cap)
     logs.append(text)
 
 
@@ -191,13 +192,15 @@ def _edit_file_binding(rt, file_path, old_string, new_string, replace_all=False)
     return _log_binding_call(rt, result)
 
 
-def _bash_binding(rt, command, timeout=60):
-    """命名空间内的 bash 绑定：在事件循环里同步执行，长命令会卡住服务端。"""
-    from app import tools
+def _shell_binding(rt, command, timeout=60):
+    """命名空间内的同步 shell 绑定，随 world_run 在线程中执行。"""
+    from app import core, shell
     try:
-        result = tools.bash(command, timeout, _card_dir(rt))
+        result = shell.run(
+            command, timeout, _card_dir(rt) or core.ROOT, core.load_settings().shell.path
+        )
     except Exception as e:
-        result = f"错误：bash 调用失败：{type(e).__name__}: {e}"
+        result = f"错误：shell 调用失败：{type(e).__name__}: {e}"
     return _log_binding_call(rt, result)
 
 
@@ -244,8 +247,8 @@ def _bindings_for(rt, name):
             out["edit_file"] = lambda file_path, old_string, new_string, replace_all=False: (
                 _edit_file_binding(rt, file_path, old_string, new_string, replace_all)
             )
-        elif tool_name == "bash":
-            out["bash"] = lambda command, timeout=60: _bash_binding(rt, command, timeout)
+        elif tool_name == "shell":
+            out["shell"] = lambda command, timeout=60: _shell_binding(rt, command, timeout)
         elif tool_name == "web_search":
             out["web_search"] = lambda query, count=None, need_content=False, ori_question=None: (
                 _web_search_binding(rt, query, count, need_content, ori_question)

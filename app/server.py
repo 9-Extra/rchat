@@ -261,6 +261,9 @@ def get_sessions(user: str | None = Depends(current_user)):
     sessions = core.list_sessions(user)
     for s in sessions:
         key = _key(user, s["id"])
+        # 侧栏每 5 秒轮询一次：开头快照（整段预设文本）只在打开会话时才有用，别塞进列表
+        s.pop("head", None)
+        s.pop("head_key", None)
         s["card_name"] = s.get("card_name") or s.get("card") or ""
         s["turns"] = core.count_turns(key)
         # 侧栏状态：正在生成 / 最近一次失败（失败事件可能不落盘，前端切走期间看不到）
@@ -678,7 +681,13 @@ def preview(req: Preview, user: str | None = Depends(current_user)):
             draft = None
         # 预览展示的就是真实生成会用的那一份 TurnConfig（同一处构造，不会与线上漂移）
         turn = core.build_turn(state)
-        input_items = core.build_input(state, history, draft, turn)
+        if draft:
+            # 预览的这条输入也走与真实发送相同的渲染（有 <preset_user_input> 时套模板）
+            history = history + [
+                core.apply_user_context(state, {"role": "user", "content": draft})
+            ]
+        core.ensure_head(state)  # 只改内存副本：预览不落盘
+        input_items = core.build_input(state, history, turn)
     except ValueError as e:
         # 预设宏执行失败：用户侧错误，返回 400 而非 500
         raise HTTPException(400, str(e))
@@ -817,6 +826,7 @@ def _prepare(name: str, mode: str, user_input: str | None) -> dict:
     state = core.load_state(name)
     history = core.load_history(name)
     draft = None
+    draft_entry = None
     if mode == "start":
         if history:
             raise ValueError("会话已开始，不能再次开局")
@@ -841,21 +851,25 @@ def _prepare(name: str, mode: str, user_input: str | None) -> dict:
                 raise ValueError("摘要块是压缩后的前情起点，不能重新生成")
             history.pop()
         if history and history[-1]["role"] == "user":
-            draft = history.pop()["content"]
+            draft_entry = history.pop()
+            draft = draft_entry["content"]
     # 世界状态对齐到当前历史长度（重生成/回滚后状态跟着回退；
     # 上一轮被打断时丢弃未提交的内存改动）。用户块尚未追加，这个长度即上一轮 commit 的长度。
     world.sync(name, len(history))
-    # 拼装本次请求用的是「追加用户块之前」的历史 + draft（预设的用户输入模板只作用于
-    # 这一次请求，落盘保留原文；回放时读到的就是原文）
-    history_wo_user = list(history)
     if draft is not None:
-        # 先把用户块落盘：之后无论被打断、出错还是进程重启，这句输入都不会丢
-        history.append({"role": "user", "content": draft})
+        # 先把用户块落盘：之后无论被打断、出错还是进程重启，这句输入都不会丢。
+        # 发送文本（<preset_user_input>）在这里渲染一次并存进块里，回放/重掷不再重渲。
+        entry = draft_entry or {"role": "user", "content": draft}
+        core.apply_user_context(state, entry)
+        history.append(entry)
         core.save_history(name, history)
     # 本轮实际生效的配置：Settings + 会话覆盖 + 预设派生的工具白名单，全项目只在这一处构造。
-    # 放在拼装输入之前，是因为上下文形状（messages / input_items）由它决定。
     turn = core.build_turn(state)
-    input_items = core.build_input(state, history_wo_user, draft, turn)
+    # 开头（预设宏）只在会话开始时渲染一次，之后用存下来的文本；只有预设/角色卡/
+    # 开场输入/解释器配置变了才重渲（见 core.ensure_head）。
+    if core.ensure_head(state):
+        core.save_state(state)
+    input_items = core.build_input(state, history, turn)
     return {
         "name": name,
         "mode": mode,
@@ -1033,6 +1047,8 @@ def _prepare_options(name: str) -> dict:
         raise ValueError("最后一轮不是 AI 块，没有可以重新生成选项的对象")
     entry = history[-1]
     turn = core.build_turn(state)
+    if core.ensure_head(state):
+        core.save_state(state)
     return {
         "name": name,
         "turn": turn,
@@ -1230,6 +1246,8 @@ def _prepare_compact(name: str, extra: str) -> dict:
         raise ValueError(
             f"没有可压缩的内容：保留最近 {turn.compact_keep_turns} 轮原文后，前面已经没有历史了"
         )
+    if core.ensure_head(state):
+        core.save_state(state)
     return {
         "name": name,
         "state": state,

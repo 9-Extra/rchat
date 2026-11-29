@@ -30,7 +30,9 @@ class InterruptMarkerTest(AppTestCase):
 
         state = core.load_state(key)
         turn = core.build_turn(state)
-        items = core.build_input(state, history[:-1], "下一句", turn)
+        items = core.build_input(
+            state, history[:-1] + [{"role": "user", "content": "下一句"}], turn
+        )
         texts = [json.dumps(x, ensure_ascii=False) for x in items]
         joined = "\n".join(texts)
         self.assertNotIn("interrupted", joined)

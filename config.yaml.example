@@ -37,6 +37,11 @@ reasoning_effort: "medium"  # 思考强度默认值：none/low/medium/high/max�
 # 到侧栏。compact_keep_turns 是压缩时保留最近几轮原文不压，0 = 全部压成摘要（实验用）。
 compact_keep_turns: 3
 
+# shell 工具：默认按平台自动选择（Windows: pwsh → powershell；其它平台: bash → sh）。
+# 预设里用 {{shell_environment}} 宏取一次解释器/版本/工作目录（写进开头的 section；整个会话只在开头取一次）。
+# shell:
+#   path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe"  # 显式指定解释器路径或 PATH 中的命令名
+
 # 联网工具（web_search / web_fetch）：打的是 DeepSeek 的 Search / Fetch 接口，与模型端点
 # 各自独立配置。api_key 就是 DeepSeek API Key，直接把端点上那个 key 复制过来即可。
 # 只有预设的 tools 列表里启用了 web_search / web_fetch 才用得上这一段（不写不报错）。

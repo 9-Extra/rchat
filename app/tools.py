@@ -1,23 +1,19 @@
-"""工具实现（read_file/write_file/edit_file/bash/web_search/web_fetch）与工具分发。
+"""工具实现（read_file/write_file/edit_file/shell/web_search/web_fetch）与工具分发。
 
-文件类工具的相对路径以当前会话角色卡所在目录为基准（也接受绝对路径），bash 在该目录下执行。
+文件类工具的相对路径以当前会话角色卡所在目录为基准（也接受绝对路径），shell 在该目录下执行。
 web_search / web_fetch 打 DeepSeek 的 Search / Fetch 接口，配置见 config.yaml 的 web_tools 段。
 启用哪些工具由会话预设 frontmatter 的 tools 白名单决定（见 core.preset_tools）。
 """
 import asyncio
 import json
 import logging
-import os
-import shutil
-import signal
-import subprocess
-import sys
 import urllib.parse
 from pathlib import Path
 
 import httpx
 
-from app import config, core, world
+from app import config, core, shell, world
+from app.text import truncate_middle
 
 logger = logging.getLogger("airp.tools")
 
@@ -30,14 +26,8 @@ MAX_BYTES = 50 * 1024
 # 超过该大小的文件拒绝读取
 MAX_FILE_BYTES = 20 * 1024 * 1024
 
-# bash：默认与最大超时秒数（超时的命令会被终止）
-BASH_TIMEOUT = 60
-BASH_MAX_TIMEOUT = 600
-# bash 单次返回的字符上限
-BASH_MAX_CHARS = 20000
-
 # 联网工具（web_search / web_fetch）：query 长度、条数上限与返回文本的长度上限
-# （正文进上下文很贵，抓一整页时只保留开头）
+# （正文进上下文很贵，超长时头尾各留一半，见 app/text.py 的 truncate_middle）
 WEB_QUERY_MAX = 128
 WEB_COUNT_MAX = 50
 WEB_SEARCH_CONTENT_CHARS = 1500  # need_content 时每条结果的正文保留字符数
@@ -98,7 +88,7 @@ def read_file(
     for i in range(offset - 1, min(total, offset - 1 + limit)):
         line = lines[i]
         if len(line) > MAX_LINE_LENGTH:
-            line = line[:MAX_LINE_LENGTH] + "… (行已截断)"
+            line = truncate_middle(line, MAX_LINE_LENGTH)
         b = len(line.encode("utf-8")) + (1 if out else 0)
         if out_bytes + b > MAX_BYTES:
             truncated = True
@@ -220,230 +210,6 @@ def edit_file(
     return f'已替换 "{absolute}" 中的 {replaced} 处（现共 {_count_lines(out)} 行）'
 
 
-_SHELL: str | None = None
-# 探测失败时记录试过的位置，供报错提示用
-_SHELL_TRIED: tuple = ()
-_SHELL_PROBED = False
-
-# Windows 上 Git for Windows 默认只把 ...\Git\cmd 写进 PATH，而 bash.exe 在 ...\Git\bin，
-# 所以 PATH 查不到时按这些常见安装位置兜底（%VAR% 会被展开）
-_GIT_BASH_DIRS = (
-    r"C:\Program Files\Git\bin",
-    r"C:\Program Files (x86)\Git\bin",
-    r"%LOCALAPPDATA%\Programs\Git\bin",
-    r"%USERPROFILE%\scoop\apps\git\current\bin",
-)
-
-# 探测 bash 用的短命令超时：只跑一次，别让一个坏候选把首次调用卡太久
-BASH_PROBE_TIMEOUT = 5
-# 超时杀进程树后，再给管道这么久把剩余输出收回来（孙进程可能还攥着管道）
-BASH_KILL_GRACE = 2
-
-
-def _is_wsl_bash_stub(path: str | Path) -> bool:
-    """WindowsApps 下的 bash.exe 是 WSL 的 0 字节 App Execution Alias，不是 Git Bash。
-
-    它跑 `-c` 会一直挂着等 WSL 启动（实测连 `echo hi` 都要挂满工具超时），探测时跳过。
-    """
-    if sys.platform != "win32":
-        return False
-    try:
-        parts = [part.lower() for part in Path(path).parts]
-    except (OSError, ValueError):
-        return False
-    return "windowsapps" in parts and Path(path).name.lower() in {"bash", "bash.exe"}
-
-
-def _probe_shell(path: str) -> bool:
-    """跑一条极短命令确认这个 bash 真能用（挡住 WSL 启动器 / 坏安装）。"""
-    try:
-        proc = subprocess.run(
-            [path, "-c", "printf rchat-ok"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=BASH_PROBE_TIMEOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0 and "rchat-ok" in (proc.stdout or "")
-
-
-def _shell_candidates() -> list[str]:
-    """按优先级给出 bash 候选：Windows 先看 Git Bash 的常见安装目录。"""
-    candidates: list[str] = []
-    if sys.platform == "win32":
-        for directory in _GIT_BASH_DIRS:
-            candidate = Path(os.path.expandvars(directory)) / "bash.exe"
-            if candidate.is_file():
-                candidates.append(str(candidate))
-    for name in ("bash", "bash.exe", "sh"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(found)
-    unique: list[str] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        key = os.path.normcase(os.path.abspath(candidate))
-        if key not in seen:
-            seen.add(key)
-            unique.append(candidate)
-    return unique
-
-
-def _shell() -> str | None:
-    """定位可用的 bash（首次调用时探测并缓存）。"""
-    global _SHELL, _SHELL_TRIED, _SHELL_PROBED
-    if not _SHELL_PROBED:
-        tried: list[str] = []
-        found: str | None = None
-        for candidate in _shell_candidates():
-            if _is_wsl_bash_stub(candidate):
-                tried.append(f"{candidate}（WSL 启动器，跳过）")
-                continue
-            tried.append(candidate)
-            if _probe_shell(candidate):
-                found = candidate
-                break
-        _SHELL = found
-        _SHELL_TRIED = tuple(tried)
-        _SHELL_PROBED = True
-    return _SHELL
-
-
-def _kill_tree(proc: subprocess.Popen) -> None:
-    """超时后杀掉整棵进程树。
-
-    只杀 bash 会留下攥着管道写端的孙进程，`communicate()` 会一直等到它们退出——实测
-    `sleep 5` 配 1s 超时，实际要 5s 才返回。Windows 上 `&` 启动的后台进程会在 bash
-    退出后逃出 taskkill 的树，仍可能留下孤儿；POSIX 的 killpg 能覆盖这种情况。
-    """
-    if proc.poll() is not None:
-        return
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-            return
-        except (OSError, subprocess.SubprocessError):
-            pass
-    else:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            return
-        except OSError:
-            pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-
-
-def _timeout_text(chunk) -> str:
-    """把超时路径拿到的输出片段统一成 str。
-
-    `TimeoutExpired.stdout/stderr` 即使 `text=True` 也是 bytes——CPython 在
-    `_check_timeout` 里用 `b''.join(...)` 构造异常，不走 TextIOWrapper。Linux 上超时前
-    已经读到的输出会进这里，直接和第二次 `communicate()` 的 str 相加就抛
-    `TypeError: can't concat str to bytes`（Windows 上通常是 None/空，所以不易发现）。
-    截断的 UTF-8 尾巴用 replace 兜住。
-    """
-    if not chunk:
-        return ""
-    if isinstance(chunk, bytes):
-        return chunk.decode("utf-8", "replace")
-    return chunk
-
-
-def bash(command: str, timeout: int = BASH_TIMEOUT, cwd: str | Path | None = None) -> str:
-    """在工作目录里跑一段 shell 命令，返回退出码与合并后的输出。
-
-    输出超长时只保留开头；超时的命令连同子进程一起终止（Windows 上 `&` 后台进程可能
-    逃逸，别用它起常驻服务）。stdin 接空设备，所以需要交互输入的命令会立刻拿到 EOF，
-    而不是挂到超时。所有错误以文本返回，由模型自行纠正。
-    """
-    if not isinstance(command, str) or not command.strip():
-        return "错误：command 不能为空"
-    if (
-        not isinstance(timeout, int)
-        or isinstance(timeout, bool)
-        or not 1 <= timeout <= BASH_MAX_TIMEOUT
-    ):
-        return f"错误：timeout 必须是 1..{BASH_MAX_TIMEOUT} 之间的整数"
-    shell = _shell()
-    if shell is None:
-        tried = f"；已尝试：{', '.join(_SHELL_TRIED)}" if _SHELL_TRIED else ""
-        return (
-            "错误：找不到可用的 bash（Windows 上需要安装 Git Bash，并确保 bash 在 PATH 中，"
-            "或存在于 Git 的 bin 目录；WindowsApps 下的 bash 是 WSL 启动器，会挂住，不算）"
-            f"{tried}"
-        )
-    workdir = Path(cwd) if cwd else core.ROOT
-    workdir.mkdir(parents=True, exist_ok=True)
-
-    def render(output: str, exit_code) -> str:
-        output = output[:BASH_MAX_CHARS]
-        note = "（输出已截断，只保留开头部分）" if len(output) >= BASH_MAX_CHARS else ""
-        return (
-            f"<cwd>{workdir}</cwd>\n<exit_code>{exit_code}</exit_code>\n"
-            f"<output>\n{output}{note}</output>"
-        )
-
-    try:
-        proc = subprocess.Popen(
-            [shell, "-c", command],
-            cwd=str(workdir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=sys.platform != "win32",
-        )
-    except Exception as e:
-        return f"错误：{type(e).__name__}: {e}"
-
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        # 先收下已经读到的部分，再杀整棵树，最后把剩下的读回来
-        partial_out = _timeout_text(e.stdout)
-        partial_err = _timeout_text(e.stderr)
-        _kill_tree(proc)
-        try:
-            rest_out, rest_err = proc.communicate(timeout=BASH_KILL_GRACE)
-        except subprocess.TimeoutExpired:
-            rest_out, rest_err = "", ""
-            try:
-                proc.kill()
-                proc.wait(timeout=1)
-            except (OSError, subprocess.SubprocessError):
-                pass
-        partial = (partial_out + _timeout_text(rest_out)) + (
-            partial_err + _timeout_text(rest_err)
-        )
-        return (
-            f"错误：命令超过 {timeout}s 未结束，已被终止。\n<output>\n"
-            f"{partial[:BASH_MAX_CHARS]}</output>"
-        )
-    return render((stdout or "") + (stderr or ""), proc.returncode)
-
-
-def _truncate(text: str, limit: int) -> str:
-    """超长文本截断，并在末尾说明原文有多长。"""
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}…（已截断，原文 {len(text)} 字符）"
-
-
 def _api_error(resp) -> str:
     """把 Search/Fetch 的错误响应压成一句话：状态码 + 含义 + 接口给的 message。"""
     hint = {
@@ -520,9 +286,9 @@ def _format_search_results(query: str, results: list) -> str:
             lines.append("   摘要：" + summary)
         content = str(item.get("content") or "").strip()
         if content:
-            lines.append("   正文：" + _truncate(content, WEB_SEARCH_CONTENT_CHARS))
+            lines.append("   正文：" + truncate_middle(content, WEB_SEARCH_CONTENT_CHARS))
     lines.append("</results>")
-    return _truncate("\n".join(lines), WEB_SEARCH_MAX_CHARS)
+    return truncate_middle("\n".join(lines), WEB_SEARCH_MAX_CHARS)
 
 
 def web_search(query, count=None, need_content: bool = False, ori_question=None) -> str:
@@ -593,11 +359,11 @@ def web_fetch(url) -> str:
     head = f"<url>{url}</url>"
     if title:
         head += f"\n<title>{title}</title>"
-    return f"{head}\n<content>\n{_truncate(content, WEB_FETCH_MAX_CHARS)}\n</content>"
+    return f"{head}\n<content>\n{truncate_middle(content, WEB_FETCH_MAX_CHARS)}\n</content>"
 
 
 def _session_card_dir(session: str):
-    """会话工具调用的相对路径基准 / bash 工作目录：角色卡所在目录。返回 (目录, 错误文本)。"""
+    """会话工具调用的相对路径基准 / shell 工作目录：角色卡所在目录。返回 (目录, 错误文本)。"""
     try:
         state = core.load_state(session)
         card = core.load_cards().get(state.get("card", ""))
@@ -627,7 +393,7 @@ async def execute_tool(session: str, name: str, arguments: str) -> str:
     """执行一个工具调用，返回模型的 function_call_output 文本。
 
     arguments 是模型给出的 JSON 字符串;解析失败/未知工具同样以文本返回。
-    文件类工具的相对路径以当前会话角色卡所在目录为基准，bash 在该目录下执行；
+    文件类工具的相对路径以当前会话角色卡所在目录为基准，shell 在该目录下执行；
     只有会话预设 tools 白名单里启用的工具才会执行（见 core.preset_tools）。
     """
     try:
@@ -714,9 +480,13 @@ async def execute_tool(session: str, name: str, arguments: str) -> str:
                 args.get("replace_all") is True,
                 base_dir=base_dir,
             )
-        # bash：subprocess 阻塞执行，放进工作线程，避免长命令卡住事件循环
+        # shell：subprocess 阻塞执行，放进工作线程，避免长命令卡住事件循环
         return await asyncio.to_thread(
-            bash, args.get("command", ""), args.get("timeout", BASH_TIMEOUT), base_dir
+            shell.run,
+            args.get("command", ""),
+            args.get("timeout", shell.SHELL_TIMEOUT),
+            base_dir or core.ROOT,
+            core.load_settings().shell.path,
         )
     except Exception as e:
         logger.exception("工具 %s 执行失败", name)

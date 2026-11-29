@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from app import config
+from app import config, shell
 from app.config import EFFORT_LEVELS, ROOT, Settings, TurnConfig
 
 PRESET_DIR = ROOT / "preset"
@@ -150,11 +150,11 @@ _EDIT_FILE_TOOL_DEF = {
     },
 }
 
-_BASH_TOOL_DEF = {
-    "name": "bash",
+_SHELL_TOOL_DEF = {
+    "name": "shell",
     "description": (
-        "执行一段 shell 命令（Bash），返回退出码与合并后的输出（stdout 在前、stderr 在后）。"
-        "工作目录是当前会话角色卡所在目录。适合批量处理文件、跑脚本、查看环境这类事情；"
+        "执行一段 shell 命令，返回退出码与合并后的输出（stdout 在前、stderr 在后）。"
+        "解释器、版本与语法由具体的系统环境决定。"
         "命令有超时上限（默认 60 秒，最多 600 秒），超时会被终止。不要用它跑需要交互输入的命令。"
     ),
     "parameters": {
@@ -202,7 +202,7 @@ _WEB_FETCH_TOOL_DEF = {
 }
 
 # 可以直接调用的工具（选项不是工具：正文落盘后由独立请求生成）
-TOOL_NAMES = ("world_run", "read_file", "write_file", "edit_file", "bash", "web_search", "web_fetch")
+TOOL_NAMES = ("world_run", "read_file", "write_file", "edit_file", "shell", "web_search", "web_fetch")
 # 预设未声明 tools 字段时的默认工具集
 DEFAULT_TOOLS = ("world_run", "read_file")
 _TOOL_DEFS = {
@@ -210,7 +210,7 @@ _TOOL_DEFS = {
     "read_file": _READ_FILE_TOOL_DEF,
     "write_file": _WRITE_FILE_TOOL_DEF,
     "edit_file": _EDIT_FILE_TOOL_DEF,
-    "bash": _BASH_TOOL_DEF,
+    "shell": _SHELL_TOOL_DEF,
     "web_search": _WEB_SEARCH_TOOL_DEF,
     "web_fetch": _WEB_FETCH_TOOL_DEF,
 }
@@ -254,7 +254,7 @@ def _world_run_ptc_def(bindings: list) -> dict:
         "read_file": "read_file(file_path, ...)",
         "write_file": "write_file(file_path, content, ...)",
         "edit_file": "edit_file(file_path, old_string, new_string, ...)",
-        "bash": "bash(command, timeout, ...)",
+        "shell": "shell(command, timeout, ...)",
         "web_search": "web_search(query, ...)",
         "web_fetch": "web_fetch(url)",
     }
@@ -365,12 +365,21 @@ def _preset_env(state: dict, preset: dict, card: dict) -> dict:
 
     角色卡里的 `<game_beginning>` 只是前端「选择开局」候选，不再有同名宏：开局通过
     `user_input` 进入上下文。
+
+    `shell_environment` 是解释器 + 工作目录的单行快照（见 shell.describe）。它每次渲染都
+    重新取值，所以在正常使用中逐字稳定；会话中途换解释器会让它变（UB，会破坏前缀缓存）。
     """
     return {
         **MACRO_MODULES,
         "game_setting": card["setting"],
         "user_setting": card["user_setting"],
         "user_input": state.get("opening_input", ""),
+        # shell 环境：解释器 + 工作目录，只在这里取一次并渲染成文本。预设把它写进开头的
+        # section 即可，不跟踪后续变化（会话中途换解释器 = UB，见 app/shell.py）。
+        "shell_environment": shell.describe(
+            load_settings().shell.path,
+            str(Path(card["path"]).parent) if card.get("path") else str(ROOT),
+        ),
     }
 
 
@@ -530,12 +539,31 @@ def _split_frontmatter(text: str):
     return {}, text
 
 
+def _preset_paths() -> list:
+    return sorted(PRESET_DIR.glob("*.md"))
+
+
+def _card_paths() -> list:
+    # id 用相对路径（去 .md），天然唯一
+    return sorted(GAMES_DIR.glob("*.md")) + sorted(GAMES_DIR.glob("*/*.md"))
+
+
+def preset_signature() -> tuple:
+    """预设文件签名；会话开头快照用它判断预设有没有被编辑过。"""
+    return _file_signature(_preset_paths())
+
+
+def cards_signature() -> tuple:
+    """角色卡文件签名；同上。"""
+    return _file_signature(_card_paths())
+
+
 def load_presets() -> dict:
     """加载全部预设。解析结果按文件签名缓存（工具循环里每次调用都要读，别每轮重解析）。
 
     返回顶层浅拷贝：调用方只读，不要改嵌套结构（tools/user_input_template 等）。
     """
-    paths = sorted(PRESET_DIR.glob("*.md"))
+    paths = _preset_paths()
     sig = _file_signature(paths)
     hit = _CACHE.get("presets")
     if hit is not None and hit[0] == sig:
@@ -571,8 +599,7 @@ def load_presets() -> dict:
 
 def load_cards() -> dict:
     """加载全部角色卡。按文件签名缓存，返回顶层浅拷贝（调用方只读）。"""
-    # id 用相对路径（去 .md），天然唯一
-    paths = sorted(GAMES_DIR.glob("*.md")) + sorted(GAMES_DIR.glob("*/*.md"))
+    paths = _card_paths()
     sig = _file_signature(paths)
     hit = _CACHE.get("cards")
     if hit is not None and hit[0] == sig:
@@ -932,14 +959,82 @@ def count_turns(name: str) -> int:
 # ---------- 上下文拼装 ----------
 
 def _message_item(role: str, content: str) -> dict:
-    """预设 section 对应的 Responses message 项。assistant 用 output_text,其余用 input_text。"""
+    """一条消息对应的 Responses message 项。assistant 用 output_text,其余用 input_text。"""
     part_type = "output_text" if role == "assistant" else "input_text"
     return {"type": "message", "role": role, "content": [{"type": part_type, "text": content}]}
 
 
-def _build_input_responses(state, history, draft, preset, env):
+def _user_text(entry: dict) -> str:
+    """用户块实际发送的文本：有 <preset_user_input> 时是渲染并落盘的 context，否则就是原文。"""
+    return entry.get("context", entry["content"])
+
+
+def head_key(state: dict) -> list:
+    """开头快照的失效键：这些变了才重渲，其余一律沿用已存的文本。
+
+    故意不含 shell 探测结果：解释器在会话开头取一次，之后换掉按 UB 处理（见 app/shell.py）。
+    """
+    return [
+        state["preset"],
+        [list(item) for item in preset_signature()],
+        state["card"],
+        [list(item) for item in cards_signature()],
+        state.get("opening_input", ""),
+        load_settings().shell.path,
+    ]
+
+
+def render_head(state: dict) -> list:
+    """把预设 section 渲染成 [{role, content}]：这就是会话开头那段上下文。"""
+    preset = load_presets()[state["preset"]]
+    card = load_cards()[state["card"]]
+    env = _preset_env(state, preset, card)
+    return [
+        {"role": sec["role"], "content": render_template(sec["content"], env)}
+        for sec in preset["sections"]
+    ]
+
+
+def ensure_head(state: dict) -> bool:
+    """保证 state["head"] 与当前输入一致；返回是否改动了 state（落盘由调用方决定）。
+
+    改预设 / 角色卡 / 开场输入 / 解释器配置才重渲，其余情况直接用存下来的文本：
+    宏（含 {{shell_environment}}）只在开头渲染一次，之后不可能再漂移。
+    """
+    key = head_key(state)
+    if state.get("head") is not None and state.get("head_key") == key:
+        return False
+    state["head"] = render_head(state)
+    state["head_key"] = key
+    return True
+
+
+def render_user_context(state: dict, content: str) -> str | None:
+    """按预设的 <preset_user_input> 渲染一句用户输入；预设没定义这个块时返回 None。"""
+    preset = load_presets()[state["preset"]]
+    template = preset.get("user_input_template")
+    if template is None:
+        return None
+    card = load_cards()[state["card"]]
+    env = _preset_env(state, preset, card)
+    return render_template(template, {**env, "user_input": content})
+
+
+def apply_user_context(state: dict, entry: dict) -> dict:
+    """给用户块补上实际发送的文本（`context`），只在有模板且尚未存过时渲染。
+
+    渲染一次就落盘，之后回放 / 重掷都用存下来的文本——发送 = 存储 = 回放。
+    """
+    if entry.get("role") == "user" and "context" not in entry:
+        rendered = render_user_context(state, entry["content"])
+        if rendered is not None:
+            entry["context"] = rendered
+    return entry
+
+
+def _build_input_responses(head: list, history: list) -> list:
     """拼装 Responses API 的 input_items。"""
-    items = [_message_item(sec["role"], render_template(sec["content"], env)) for sec in preset["sections"]]
+    items = [_message_item(sec["role"], sec["content"]) for sec in head]
     call_n = 0
     for entry in history:
         if entry["role"] == "assistant":
@@ -967,21 +1062,13 @@ def _build_input_responses(state, history, draft, preset, env):
             if entry.get("content"):
                 items.append(_message_item("assistant", entry["content"]))
         else:
-            items.append(_message_item("user", entry["content"]))
-    # 输入框中的本次输入：作为新的 user message 拼在末尾,请求以 user message 结尾。
-    # 预设含 preset_user_input 块时,先按模板渲染(提供 user_input 变量);
-    # 渲染只影响本次发送,落盘的 history 仍是渲染前的原文。
-    if draft and history and history[-1]["role"] == "assistant":
-        template = preset.get("user_input_template")
-        if template is not None:
-            draft = render_template(template, {**env, "user_input": draft})
-        items.append(_message_item("user", draft))
+            items.append(_message_item("user", _user_text(entry)))
     return items
 
 
-def _build_input_chat_completions(state, history, draft, preset, env):
+def _build_input_chat_completions(head: list, history: list) -> list:
     """拼装 Chat Completions API 的 messages 列表。"""
-    messages = [{"role": sec["role"], "content": render_template(sec["content"], env)} for sec in preset["sections"]]
+    messages = [{"role": sec["role"], "content": sec["content"]} for sec in head]
     call_n = 0
     for entry in history:
         if entry["role"] == "assistant":
@@ -1014,30 +1101,23 @@ def _build_input_chat_completions(state, history, draft, preset, env):
                     "reasoning_content": entry_reasoning,
                 })
         else:
-            messages.append({"role": "user", "content": entry["content"]})
-    # 输入框中的本次输入：作为新的 user message 拼在末尾。
-    if draft and history and history[-1]["role"] == "assistant":
-        template = preset.get("user_input_template")
-        if template is not None:
-            draft = render_template(template, {**env, "user_input": draft})
-        messages.append({"role": "user", "content": draft})
+            messages.append({"role": "user", "content": _user_text(entry)})
     return messages
 
 
-def build_input(state: dict, history: list, draft, turn: TurnConfig) -> list:
-    """拼装发送给模型的完整输入。按本次生效的 api_type 返回 Responses input_items 或
-    Chat Completions messages —— turn 由 `build_turn()` 构造，和发给 llm 的是同一个对象，
-    保证「上下文形状」与「请求形状」不会各说各话。
+def build_input(state: dict, history: list, turn: TurnConfig) -> list:
+    """拼装发送给模型的完整输入：state["head"]（会话开头）+ history（原样回放）。
 
-    首句（state["opening_input"]）不走 draft：它由预设 section 的 {{user_input}} 渲染，
-    不会在 history 里多出一条 user 块；draft 只表示「这一轮输入框里的新输入」。
+    这里不再有任何宏渲染：开头的宏在会话开始时渲一次存进 state["head"]，用户输入的
+    <preset_user_input> 在块创建时渲一次存进 entry["context"]。所以同一份上下文每次
+    拼出来的字节完全一致（前缀缓存友好），也不会因为 random / time / 换解释器而漂移。
+
+    turn 只用来选 api_type，保证「上下文形状」与「请求形状」一致。
     """
-    preset = load_presets()[state["preset"]]
-    card = load_cards()[state["card"]]
-    env = _preset_env(state, preset, card)
+    head = state.get("head")
     if turn.endpoint.api_type == "chat_completions":
-        return _build_input_chat_completions(state, history, draft, preset, env)
-    return _build_input_responses(state, history, draft, preset, env)
+        return _build_input_chat_completions(head, history)
+    return _build_input_responses(head, history)
 
 
 def build_options_input(state: dict, history: list, content: str, tool_calls: list,
@@ -1060,7 +1140,7 @@ def build_options_input(state: dict, history: list, content: str, tool_calls: li
         "reasoning": reasoning,
         "tool_calls": tool_calls,
     }
-    items = list(build_input(state, history + [entry], None, turn))
+    items = list(build_input(state, history + [entry], turn))
     preset = load_presets()[state["preset"]]
     card = load_cards()[state["card"]]
     instruction = options_instruction(preset, _preset_env(state, preset, card))
@@ -1103,7 +1183,7 @@ def build_compact_input(state: dict, history: list, turn: TurnConfig, extra: str
     已校验），所以这次请求是上一次正文请求的严格续写，端点侧的前缀缓存能整段命中——
     压缩只付输出的钱，而不是把整段上下文再买一遍。
     """
-    items = build_input(state, history, None, turn)
+    items = build_input(state, history, turn)
     instruction = ""
     if extra.strip():
         # 用户的额外要求放在指令**前面**：末尾必须是「直接输出摘要正文」那句，否则模型
