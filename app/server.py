@@ -148,6 +148,18 @@ def _busy(key: str) -> None:
         raise HTTPException(409, "该会话正在生成中，请先打断或等它结束")
 
 
+def _with_options_generator(state: dict) -> dict:
+    """把实际生效的选项生成器写进响应字段（只改内存副本，不落盘）。
+
+    state 里的选择可能因换预设/删块而失效；这里统一回退到默认项（卡 > 预设 > 内置），
+    前端始终能显示一个具体的生成器，不提供「自动」这种说不清的选项。
+    """
+    generator = core.resolve_option_generator(state)
+    state["options_generator"] = generator["id"]
+    state["options_generator_label"] = core.option_generator_label(generator)
+    return state
+
+
 # 每会话一把锁，解决两个问题：
 # 1) 「检查是否在生成」与「注册本轮生成」之间原本有个毫秒级窗口（_busy 在工作线程里
 #    跑，_active 在事件循环里写）：撞上时回滚会被随后那一轮的 save_history 覆盖回去；
@@ -234,21 +246,29 @@ def favicon():
 
 @app.get("/api/presets")
 def get_presets():
+    try:
+        presets = core.load_presets()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return [
         {"id": p["id"], "name": p["name"], "description": p["description"]}
-        for p in core.load_presets().values()
+        for p in presets.values()
     ]
 
 
 @app.get("/api/cards")
 def get_cards():
+    try:
+        cards = core.load_cards()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return [
         {
             "id": c["id"],
             "name": c["name"],
             "description": c["description"],
         }
-        for c in core.load_cards().values()
+        for c in cards.values()
     ]
 
 
@@ -299,7 +319,8 @@ class CreateSession(BaseModel):
 def post_session(req: CreateSession, user: str | None = Depends(current_user)):
     # 名字归一化、留空自动命名、作用域拼装都在 core.create_session 里（格式规则只在一处）
     try:
-        return core.create_session(user, req.name, req.preset, req.card)
+        state = core.create_session(user, req.name, req.preset, req.card)
+        return _with_options_generator(state)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -341,6 +362,8 @@ def get_session(name: str, history_from: int = 0, user: str | None = Depends(cur
         state["compact_keep_turns"] = core.resolve_compact_keep_turns(
             state.get("compact_keep_turns"), settings
         )
+        # 选中项可能因换预设/删块失效；返回实际生效的那一项（卡 > 预设 > 内置）
+        _with_options_generator(state)
         # 正在进行的一轮生成：用户输入已在开局时落盘，前端靠 mode/user_input 还原界面
         # （regenerate 时被替换掉的旧 AI 块已从磁盘删掉），再接 /stream 续看
         gen = _gen_of(key)
@@ -462,12 +485,29 @@ async def switch_preset(name: str, req: SwitchPreset, user: str | None = Depends
     key = _key(user, name)
     async with _lock_for(key):
         _busy(key)
-        if req.preset not in core.load_presets():
-            raise HTTPException(400, "预设不存在")
-        state = core.load_state(key)
-        state["preset"] = req.preset
-        core.save_state(state)
-    return state
+        try:
+            presets = core.load_presets()
+            if req.preset not in presets:
+                raise HTTPException(400, "预设不存在")
+            state = core.load_state(key)
+            old_preset, old_id = state["preset"], state.get("options_generator")
+            state["preset"] = req.preset
+            # 换预设时，旧预设里的选择一律作废（同名块内容也可能完全不同），落到新环境
+            # 的默认项；卡/内置的选择不受预设影响，仍存在就保留。始终存具体 id，不留
+            # 「自动」状态。
+            card = core.load_cards().get(state["card"], {})
+            generators = core.option_generators(presets[req.preset], card)
+            if (
+                (old_preset != req.preset and str(old_id or "").startswith("preset:"))
+                or old_id not in {g["id"] for g in generators}
+            ):
+                state["options_generator"] = generators[0]["id"]
+            core.save_state(state)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except FileNotFoundError:
+            raise HTTPException(404, "session 不存在")
+    return _with_options_generator(state)
 
 
 class SetReasoningEffort(BaseModel):
@@ -569,6 +609,91 @@ async def set_options(name: str, req: SetOptions, user: str | None = Depends(cur
         state["options_enabled"] = req.enabled
         core.save_state(state)
     return state
+
+
+@app.get("/api/sessions/{name}/options_generators")
+def get_options_generators(name: str, user: str | None = Depends(current_user)):
+    """当前会话可用的选项生成器列表（不含完整提示词，按需用 render 接口取）。
+
+    顺序就是默认优先级：角色卡 > 预设 > 内置。`selected` 是实际生效的 id；会话里存的
+    选择失效时这里返回回退后的默认项。
+    """
+    key = _key(user, name)
+    try:
+        state = core.load_state(key)
+        generators = core.list_option_generators(state)
+        selected = core.resolve_option_generator(state)
+    except FileNotFoundError:
+        raise HTTPException(404, "session 不存在")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {
+        "selected": selected["id"],
+        "generators": [
+            {
+                "id": g["id"],
+                "source": g["source"],
+                "name": g["name"],
+                "label": core.option_generator_label(g),
+                "chars": len(g["text"]),
+            }
+            for g in generators
+        ],
+    }
+
+
+@app.get("/api/sessions/{name}/options_generators/render")
+def render_options_generator(
+    name: str, id: str, user: str | None = Depends(current_user)
+):
+    """按当前会话的宏环境渲染某个生成器的完整提示词，供选择弹窗查看。
+
+    渲染失败也返回 200：`error` + `raw` 让前端能同时展示错误和原始块文本；选中它生成
+    选项时，同样的错误会记进 options_error，正文不受影响。
+    """
+    key = _key(user, name)
+    try:
+        state = core.load_state(key)
+        generator = next(
+            (g for g in core.list_option_generators(state) if g["id"] == id), None
+        )
+        if generator is None:
+            raise HTTPException(404, f"选项生成器不存在: {id}")
+        try:
+            text = core.render_option_generator(state, generator)
+        except ValueError as e:
+            return {"id": id, "error": str(e), "raw": generator["text"]}
+        return {"id": id, "text": text}
+    except FileNotFoundError:
+        raise HTTPException(404, "session 不存在")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+class SetOptionsGenerator(BaseModel):
+    id: str
+
+
+@app.post("/api/sessions/{name}/options_generator")
+async def set_options_generator(
+    name: str, req: SetOptionsGenerator, user: str | None = Depends(current_user)
+):
+    """切换选项生成器：只影响下一次选项请求末尾的指令，不重 roll 已生成的选项。"""
+    key = _key(user, name)
+    async with _lock_for(key):
+        _busy(key)
+        try:
+            state = core.load_state(key)
+            generators = core.list_option_generators(state)
+            if req.id not in {g["id"] for g in generators}:
+                raise HTTPException(400, f"选项生成器不存在: {req.id}")
+            state["options_generator"] = req.id
+            core.save_state(state)
+        except FileNotFoundError:
+            raise HTTPException(404, "session 不存在")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    return _with_options_generator(state)
 
 
 class EditOpening(BaseModel):
@@ -964,8 +1089,8 @@ async def _run(gen: dict, prep: dict) -> None:
         if done is None:
             raise RuntimeError("API 未返回完整结果")
         # 正文已经是完整一轮：选项是它之后的第二次请求，失败也不影响正文落盘。
-        # 选项提示词由预设的 <preset_options> 渲染，可能因空块/宏报错而构建失败；那也
-        # 只是选项没拿到，正文已经流完并会照常落盘（错误进 options_error）。
+        # 选项提示词由当前生效的 <preset_options> 生成器渲染，可能因空块/宏报错而构建
+        # 失败；那也只是选项没拿到，正文已经流完并会照常落盘（错误进 options_error）。
         if prep["options_enabled"]:
             options_started = True
             _emit(gen, {"type": "options_start"})

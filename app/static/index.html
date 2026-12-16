@@ -161,6 +161,31 @@
   #modal select, #modal input { width: 100%; }
   #modal .row { display: flex; gap: 10px; justify-content: flex-end; margin-top: 4px; }
 
+  /* ---------- 选项生成器选择弹窗 ---------- */
+  #optionsGenBtn { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  #genMask { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: none; align-items: center; justify-content: center; z-index: 60; }
+  #genModal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; width: min(920px, 94vw); max-height: 88vh; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+  #genModal h3 { font-size: 15px; }
+  #genBody { display: flex; gap: 14px; flex: 1; min-height: 0; }
+  #genList { list-style: none; margin: 0; padding: 0; width: 230px; flex: none; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+  #genList li { padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: var(--panel2); }
+  #genList li:hover { background: #2e3a54; }
+  #genList li.active { border-color: #5c79b5; background: #253047; }
+  #genList li .src { display: block; color: var(--dim); font-size: 11px; margin-top: 4px; }
+  #genList li.active .src { color: #9db6e4; }
+  #genPreviewWrap { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  #genPreviewHead { color: var(--dim); font-size: 12px; }
+  #genPreview { margin: 0; padding: 12px; background: #1a1c23; border: 1px solid #2a2d38; border-radius: 8px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 12px/1.65 ui-monospace, SFMono-Regular, Consolas, monospace; color: #c8cbd4; flex: 1; min-height: 200px; max-height: 60vh; }
+  #genPreview.error { color: #f0b0b0; }
+  #genModal .row { display: flex; gap: 10px; justify-content: flex-end; }
+  @media (max-width: 640px) {
+    #genModal { width: 94vw; max-height: 90vh; padding: 14px; }
+    #genBody { flex-direction: column; }
+    #genList { width: auto; max-height: 28vh; flex-direction: row; overflow-x: auto; }
+    #genList li { flex: 0 0 auto; max-width: 70vw; }
+    #genPreview { min-height: 160px; max-height: 40vh; }
+  }
+
   /* ---------- 登录页（只有服务端开了鉴权才出现） ---------- */
   #loginMask { position: fixed; inset: 0; background: var(--bg); display: none; align-items: center; justify-content: center; z-index: 100; }
   #loginBox { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 26px; width: 320px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
@@ -274,6 +299,7 @@
           <option value="max">最高</option>
         </select></label>
         <label>选项 <input type="checkbox" id="optionsToggle"></label>
+        <label>生成器 <button type="button" id="optionsGenBtn" title="选择选项生成器并查看完整提示词">选择/查看</button></label>
         <label>温度 <input type="number" id="tempInput" min="0" max="2" step="0.1"></label>
         <label>上限 <input type="number" id="maxTokensInput" min="1" step="1000"></label>
         <label title="压缩时保留最近几轮原文不动；0 = 全部压成摘要">压缩保留 <input type="number" id="keepTurnsInput" min="0" step="1"></label>
@@ -307,6 +333,20 @@
   </div>
 </div>
 
+<div id="genMask">
+  <div id="genModal">
+    <h3>选项生成器</h3>
+    <div id="genBody">
+      <ul id="genList"></ul>
+      <div id="genPreviewWrap">
+        <div id="genPreviewHead"></div>
+        <pre id="genPreview"></pre>
+      </div>
+    </div>
+    <div class="row"><button id="genClose">关闭</button></div>
+  </div>
+</div>
+
 <div id="loginMask">
   <div id="loginBox">
     <h3>AIRP 登录</h3>
@@ -328,6 +368,8 @@ let compacting = false;  // 正在做上下文压缩（/compact），界面按�
 let reconnecting = false; // 断线后正在退避重连（不能发新轮；切会话会 detach）
 let activeReader = null; // 进行中的流读取器，用于打断
 let stickBottom = true;  // 用户是否停留在聊天底部
+let genState = null;     // 选项生成器弹窗的数据（按会话名拉取，切换会话即失效）
+let genPreviewSeq = 0;   // 快速点多个生成器时，只让最后一次预览写进弹窗
 let overlay = null;      // 生成中的临时覆盖层（live 用户/AI 块 + 本轮流状态），不是记录
 const $ = id => document.getElementById(id);
 
@@ -502,6 +544,8 @@ async function selectSession(id) {
   selecting = true;
   updateComposer();
   detachStream();
+  $('genMask').style.display = 'none';
+  genState = null;
   let s;
   try {
     s = await api('/api/sessions/' + encodeURIComponent(id));
@@ -589,6 +633,7 @@ function renderAll(toBottom) {
   // 后端在 GET 会话时已解析出实际生效值
   $('effortSelect').value = cur.reasoning_effort || 'low';
   $('optionsToggle').checked = !!cur.options_enabled;
+  syncOptionsGeneratorBtn();
   $('tempInput').value = cur.temperature ?? '';
   $('maxTokensInput').value = cur.max_tokens ?? '';
   $('keepTurnsInput').value = cur.compact_keep_turns ?? '';
@@ -686,6 +731,98 @@ function renderEndpointSelect() {
     $('endpointSelect').innerHTML = list.map(e =>
       `<option value="${e.index}" ${e.index === cur.endpoint ? 'selected' : ''}>${esc(e.display_name)}</option>`).join('');
   });
+}
+
+// 设置行显示当前实际生效的生成器；服务端 GET 会话时已经解析并带回 label
+function syncOptionsGeneratorBtn() {
+  const btn = $('optionsGenBtn');
+  if (!btn) return;
+  btn.textContent = (cur && cur.options_generator_label) || '选择/查看';
+}
+
+async function openOptionsGenerators() {
+  if (!cur) return;
+  const sid = cur.id;
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(sid)}/options_generators`);
+    if (!cur || cur.id !== sid) return;
+    genState = data;
+    $('genMask').style.display = 'flex';
+    renderGenList();
+    await showGenPrompt(data.selected);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+function renderGenList() {
+  const list = $('genList');
+  list.innerHTML = '';
+  if (!genState) return;
+  for (const g of genState.generators) {
+    const li = document.createElement('li');
+    li.className = g.id === genState.selected ? 'active' : '';
+    const name = document.createElement('span');
+    name.textContent = g.label;
+    const meta = document.createElement('span');
+    meta.className = 'src';
+    meta.textContent = g.source === 'builtin' ? '默认提示词' : `原始 ${g.chars} 字`;
+    li.append(name, meta);
+    li.onclick = () => selectOptionsGenerator(g.id);
+    list.appendChild(li);
+  }
+}
+
+// 完整提示词按需渲染：提示词里可能引用 {{game_setting}}，一次拉全部会很重
+async function showGenPrompt(id) {
+  const seq = ++genPreviewSeq;
+  const head = $('genPreviewHead');
+  const pre = $('genPreview');
+  const g = genState && genState.generators.find(x => x.id === id);
+  const sid = cur && cur.id;
+  head.textContent = g
+    ? `将作为选项请求末尾的 user 消息发送：${g.label}`
+    : '';
+  pre.classList.remove('error');
+  pre.textContent = '加载中…';
+  try {
+    const data = await api(
+      `/api/sessions/${encodeURIComponent(sid)}/options_generators/render?id=${encodeURIComponent(id)}`
+    );
+    if (seq !== genPreviewSeq || !cur || cur.id !== sid) return;
+    if (data.error) {
+      pre.classList.add('error');
+      pre.textContent = `渲染失败：${data.error}\n\n原始块文本：\n${data.raw || ''}`;
+    } else {
+      pre.textContent = data.text || '';
+    }
+  } catch (e) {
+    if (seq !== genPreviewSeq || !cur || cur.id !== sid) return;
+    pre.classList.add('error');
+    pre.textContent = `加载失败：${e.message}`;
+  }
+}
+
+async function selectOptionsGenerator(id) {
+  if (!cur || !genState) return;
+  const sid = cur.id;
+  try {
+    if (id !== genState.selected) {
+      const s = await api(
+        `/api/sessions/${encodeURIComponent(sid)}/options_generator`, post({ id })
+      );
+      if (!cur || cur.id !== sid) return;
+      genState.selected = s.options_generator;
+      cur.options_generator = s.options_generator;
+      cur.options_generator_label = s.options_generator_label;
+      syncOptionsGeneratorBtn();
+    }
+  } catch (e) {
+    alert(e.message);
+    return;
+  }
+  renderGenList();
+  await showGenPrompt(id);
 }
 
 function closeMoreMenu() {
@@ -1788,8 +1925,12 @@ $('previewBtn').onclick = () => {
   window.open('/preview.html?session=' + enc(), '_blank');
 };
 $('presetSelect').onchange = async e => {
-  await api(`/api/sessions/${enc()}/preset`, post({ preset: e.target.value }));
-  cur.preset = e.target.value;
+  const s = await api(`/api/sessions/${enc()}/preset`, post({ preset: e.target.value }));
+  cur.preset = s.preset;
+  // 新预设可能没有原来选中的块：服务端已回退到生效项并带回 label
+  cur.options_generator = s.options_generator;
+  cur.options_generator_label = s.options_generator_label;
+  syncOptionsGeneratorBtn();
 };
 $('effortSelect').onchange = async e => {
   await api(`/api/sessions/${enc()}/reasoning_effort`, post({ effort: e.target.value }));
@@ -1800,6 +1941,11 @@ $('optionsToggle').onchange = async e => {
   const s = await api(`/api/sessions/${enc()}/options`, post({ enabled: e.target.checked }));
   cur.options_enabled = s.options_enabled;
 };
+$('optionsGenBtn').onclick = openOptionsGenerators;
+$('genClose').onclick = () => { $('genMask').style.display = 'none'; };
+$('genMask').addEventListener('click', e => {
+  if (e.target === $('genMask')) $('genMask').style.display = 'none';
+});
 $('endpointSelect').onchange = async e => {
   await api(`/api/sessions/${enc()}/endpoint`, post({ index: +e.target.value }));
   cur.endpoint = +e.target.value;

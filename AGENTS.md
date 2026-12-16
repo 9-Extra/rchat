@@ -111,9 +111,12 @@
 
 ## 预设 / 角色卡 / 选项（作者契约）
 
-- 代码只处理三类标记：`<preset_section role="system|user|assistant">`、`<preset_user_input>`、`<preset_options>`。其它 XML 标签都是预设的**内部文本**，原样发给模型。不要给新标记加语义，除非确实要改协议。
+- 代码只处理三类标记：`<preset_section role="system|user|assistant">`、`<preset_user_input>`、`<preset_options>`。其它 XML 标签都是预设的**内部文本**，原样发给模型。不要给新标记加语义，除非确实要改协议。`<preset_options>` 现在预设和角色卡都解析，且每个块必须带唯一 `name`（`<preset_options name="简洁">`）；缺名或同文件重名在加载时直接 ValueError，不做旧格式兼容。
 - `{{...}}` 按 Python 表达式 eval（`core.render_template`）。固定宏 `game_setting` / `user_setting` / `user_input` / `shell_environment`，环境里另有 `random` / `time` / `math` / `datetime`。`shell_environment` 是解释器与工作目录的一行快照（`shell.describe`，如 `<shell_environment platform="win32" available="true" name="pwsh" version="7.5.2" syntax="powershell" cwd="...\games\久远之旅" />`；cwd 就是角色卡文件所在目录），要写进开头的 section 才能影响模型第一次拼命令；它随开头快照整个会话只取一次，中途换解释器不会变。`user_input` 在预设正文（section / `<preset_options>`）里是**开场输入**（`state.opening_input`，没发过就是空串；改它会重渲开头）；`<preset_user_input>` 块里的同名变量是**本次**输入，渲染一次后存进 user 块的 `context`，回放/重掷不再重渲。**没有 `game_beginning` 宏了**：角色卡的 `<game_beginning>` 只是前端「选择开局」的候选文本，进入上下文靠 `user_input`。严格模式：未知变量或求值出错直接 ValueError，不静默兜底。预设是本机可信文件，不是安全边界。
-- `<preset_options>` 是选项请求的**完整指令**，格式要求必须由预设作者自己写清：一行一条、行首 `- `（半角短横线）、无合适选项只输出单独一行「无」、不要前言 / 后记 / 代码围栏 / JSON。代码不会在块外再补任何格式要求。块要放在 `preset_section` 外，多个块取第一个；未定义时回退 `core.OPTIONS_INSTRUCTION`。
+- `<preset_options>` 是选项请求的**完整指令**，格式要求必须由作者自己写清：一行一条、行首 `- `（半角短横线）、无合适选项只输出单独一行「无」、不要前言 / 后记 / 代码围栏 / JSON。代码不会在块外再补任何格式要求。块要放在 `preset_section`（卡里是 `<game_setting>` / `<user_setting>`）外。
+- 选项生成器是**每会话**的具体选择，存在 `state.options_generator`：`card:<name>` / `preset:<name>` / `builtin`。默认优先级角色卡 > 预设 > 内置，创建会话时就把默认项写死，不提供「自动」；换预设时来自旧预设的选择一律回退到新默认并落盘（同名块内容也可能不同），卡/内置的选择不受影响、失效时才回退。选择失效时 `resolve_option_generator` 也回退默认，GET 会话返回生效项的 `options_generator` + `options_generator_label`。
+- 切换生成器只改选项请求末尾那条 user 消息，**不进 history**，所以不会破坏正文/下一轮的前缀缓存；也不重 roll 已生成的选项。选项是否生成仍由 `options_enabled` 单独控制。
+- 相关入口：`GET /api/sessions/{name}/options_generators`（列表元数据）、`GET .../options_generators/render?id=`（按需渲染完整提示词，失败返回 `error` + `raw`）、`POST .../options_generator {id}`（切换，会话锁内校验 id）。渲染与真实选项请求共用 `core.render_option_generator`，别在端点里另拼宏环境。
 - 预设 frontmatter 的 `tools` 是白名单：顺序即 schema 顺序，未写默认 `world_run` + `read_file`，未知名字（含历史的 `respond`）直接 ValueError。`ptc: true` 时 schema 只剩 `world_run`，其余工具降级为程序内同步绑定。
 
 ## 安全与部署

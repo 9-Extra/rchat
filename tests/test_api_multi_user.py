@@ -331,5 +331,105 @@ class TurnFlowTest(AppTestCase):
         self.assertEqual(world._runtimes[self.key(None)]["ns"]["state"]["hp"], 7)
 
 
+class OptionsGeneratorApiTest(AppTestCase):
+    """选项生成器的列表 / 预览 / 切换端点，以及换预设后的回退。"""
+
+    def catalog(self, card_generators=True):
+        presets = dict(core.load_presets())
+        presets[TEST_PRESET] = {
+            **presets[TEST_PRESET],
+            "options_generators": [
+                {"name": "预设内", "text": "请给 {{user_setting}} 生成选项\n- 甲"},
+            ],
+        }
+        cards = dict(core.load_cards())
+        cards[TEST_CARD] = {
+            **cards[TEST_CARD],
+            "options_generators": (
+                [{"name": "卡内", "text": "角色卡指令\n- 乙"}] if card_generators else []
+            ),
+        }
+        return presets, cards
+
+    async def test_list_render_and_select(self):
+        presets, cards = self.catalog()
+        with (
+            mock.patch.object(core, "load_presets", return_value=presets),
+            mock.patch.object(core, "load_cards", return_value=cards),
+        ):
+            state = await self.new_session()
+            self.assertEqual(state["options_generator"], "card:卡内")
+            state = await self.get_session()
+            self.assertEqual(state["options_generator"], "card:卡内")
+            self.assertEqual(state["options_generator_label"], "角色卡 · 卡内")
+
+            data = (await self.client.get("/api/sessions/s1/options_generators")).json()
+            self.assertEqual(
+                [g["id"] for g in data["generators"]],
+                ["card:卡内", "preset:预设内", "builtin"],
+            )
+            self.assertEqual(data["selected"], "card:卡内")
+
+            rendered = (await self.client.get(
+                "/api/sessions/s1/options_generators/render",
+                params={"id": "preset:预设内"},
+            )).json()
+            self.assertIn("生成选项", rendered["text"])
+
+            r = await self.client.post(
+                "/api/sessions/s1/options_generator", json={"id": "preset:预设内"}
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["options_generator"], "preset:预设内")
+            self.assertEqual(
+                (await self.get_session())["options_generator"], "preset:预设内"
+            )
+
+            r = await self.client.post(
+                "/api/sessions/s1/options_generator", json={"id": "preset:不存在"}
+            )
+            self.assertEqual(r.status_code, 400)
+
+    async def test_switch_preset_falls_back_when_selection_disappears(self):
+        presets, cards = self.catalog(card_generators=False)
+        presets["other"] = {
+            **presets[TEST_PRESET],
+            "id": "other",
+            "name": "other",
+            "options_generators": [{"name": "另一个", "text": "别的指令"}],
+        }
+        with (
+            mock.patch.object(core, "load_presets", return_value=presets),
+            mock.patch.object(core, "load_cards", return_value=cards),
+        ):
+            state = await self.new_session()
+            self.assertEqual(state["options_generator"], "preset:预设内")
+            r = await self.client.post("/api/sessions/s1/preset", json={"preset": "other"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["options_generator"], "preset:另一个")
+            self.assertEqual(r.json()["options_generator_label"], "预设 · 另一个")
+
+    async def test_switch_preset_does_not_carry_same_named_block(self):
+        """同名块也属于旧预设：换预设后落到新预设的默认项，而不是静默沿用同名块。"""
+        presets, cards = self.catalog(card_generators=False)
+        presets["other"] = {
+            **presets[TEST_PRESET],
+            "id": "other",
+            "name": "other",
+            "options_generators": [
+                {"name": "另一个", "text": "新预设的默认指令"},
+                {"name": "预设内", "text": "同名但内容不同"},
+            ],
+        }
+        with (
+            mock.patch.object(core, "load_presets", return_value=presets),
+            mock.patch.object(core, "load_cards", return_value=cards),
+        ):
+            await self.new_session()
+            r = await self.client.post("/api/sessions/s1/preset", json={"preset": "other"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["options_generator"], "preset:另一个")
+
+
 if __name__ == "__main__":
     unittest.main()

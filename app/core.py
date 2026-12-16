@@ -21,8 +21,8 @@ PRESET_DIR = ROOT / "preset"
 GAMES_DIR = ROOT / "games"
 SESSIONS_DIR = ROOT / "sessions"
 
-# 选项请求的默认指令：未在预设里写 <preset_options> 时回退到这份文本，保证旧预设行为不变。
-# 预设定义后整段替换（见 options_instruction），所以这里同时是格式规范的参考实现。
+# 内置选项生成器：当前角色卡与预设都没有 <preset_options> 时使用，也是选择列表的兜底项。
+# 自定义块整段替换它（见 options_instruction），所以这里同时是格式规范的参考实现。
 # 必须与正文请求共用同一份 config，保证缓存命中。
 OPTIONS_INSTRUCTION = """\
 <system>
@@ -325,9 +325,10 @@ SECTION_RE = re.compile(
     r'<preset_section\s+role="(system|user|assistant)"\s*>(.*?)</preset_section>', re.S
 )
 USER_INPUT_RE = re.compile(r"<preset_user_input>(.*?)</preset_user_input>", re.S)
-# 选项指令块：正文落盘后追加到请求末尾的 user 消息。它不进入正文上下文；缺失时回退到
-# OPTIONS_INSTRUCTION。输出格式是解析器固定协议，由预设作者按规范写在这个块里。
-OPTIONS_RE = re.compile(r"<preset_options>(.*?)</preset_options>", re.S)
+# 选项生成器块：正文落盘后追加到请求末尾的 user 消息。它不进入正文上下文。
+# 预设与角色卡都可以定义多个，每个必须带 name；输出格式是解析器固定协议。
+OPTIONS_RE = re.compile(r"<preset_options\b([^>]*)>(.*?)</preset_options>", re.S)
+OPTIONS_NAME_RE = re.compile(r'(?:^|\s)name\s*=\s*"([^"]*)"')
 SETTING_RE = re.compile(r"<game_setting>(.*?)</game_setting>", re.S)
 USER_SETTING_RE = re.compile(r"<user_setting>(.*?)</user_setting>", re.S)
 BEGINNING_RE = re.compile(r"<game_beginning>(.*?)</game_beginning>", re.S)
@@ -383,25 +384,125 @@ def _preset_env(state: dict, preset: dict, card: dict) -> dict:
     }
 
 
-def options_instruction(preset: dict, env: dict) -> str:
-    """预设定义的选项指令；未定义时回退到 OPTIONS_INSTRUCTION。
+OPTIONS_SOURCE_LABELS = {"card": "角色卡", "preset": "预设", "builtin": "内置"}
 
-    块存在但为空、或宏求值失败都直接抛 ValueError，不静默兜底——选项阶段会把它记成
-    options_error，正文照常落盘。输出格式（每行「- 」开头、无合适选项输出「无」）由
-    parse_options 固定，预设作者必须在自己的指令里写清楚。
+
+def parse_options_generators(body: str, owner: str) -> list[dict]:
+    """解析一个预设/角色卡文件里的全部 <preset_options> 块。
+
+    每个块必须带非空且唯一的 name（`<preset_options name="...">`）。缺失或重名都是
+    作者错误，直接抛 ValueError，不做静默兜底——否则前端按 id 选择时无法确定是哪一块。
     """
-    raw = preset.get("options_instruction")
-    if raw is None:
-        return OPTIONS_INSTRUCTION
+    generators = []
+    names = set()
+    for match in OPTIONS_RE.finditer(body):
+        attrs, text = match.group(1), match.group(2).strip()
+        name_match = OPTIONS_NAME_RE.search(attrs)
+        if name_match is None or not name_match.group(1).strip():
+            raise ValueError(
+                f'{owner} 的 <preset_options> 缺少或为空的 name 属性'
+                '（必须写成 <preset_options name="...">）'
+            )
+        name = name_match.group(1).strip()
+        if name in names:
+            raise ValueError(f"{owner} 的 <preset_options> name 重复: {name}")
+        names.add(name)
+        generators.append({"name": name, "text": text})
+    return generators
+
+
+def option_generators(preset: dict, card: dict) -> list[dict]:
+    """当前角色卡与预设可用的选项生成器，按默认优先级排列。
+
+    顺序即默认选择：角色卡 > 预设 > 内置。每项带稳定 id（`card:<name>` /
+    `preset:<name>` / `builtin`）、来源与原始块文本。
+    """
+    generators = []
+    for entry in card.get("options_generators", []):
+        generators.append({
+            "id": f"card:{entry['name']}",
+            "source": "card",
+            "name": entry["name"],
+            "text": entry["text"],
+        })
+    for entry in preset.get("options_generators", []):
+        generators.append({
+            "id": f"preset:{entry['name']}",
+            "source": "preset",
+            "name": entry["name"],
+            "text": entry["text"],
+        })
+    generators.append({
+        "id": "builtin",
+        "source": "builtin",
+        "name": "内置",
+        "text": OPTIONS_INSTRUCTION,
+    })
+    return generators
+
+
+def list_option_generators(state: dict) -> list[dict]:
+    """会话当前可选的选项生成器列表（只读）。
+
+    卡/预设文件被删掉时仍返回内置项：会话快照（GET）不该因为选项列表而 500；
+    真正生成时若环境缺失，会在更早的 build_turn / 开头渲染处报错。
+    """
+    preset = load_presets().get(state.get("preset"), {})
+    card = load_cards().get(state.get("card"), {})
+    return option_generators(preset, card)
+
+
+def resolve_option_generator(state: dict) -> dict:
+    """会话实际生效的生成器：选中的那一项，id 失效时回退到默认项（列表第一项）。"""
+    generators = list_option_generators(state)
+    wanted = state.get("options_generator")
+    for generator in generators:
+        if generator["id"] == wanted:
+            return generator
+    return generators[0]
+
+
+def option_generator_label(generator: dict) -> str:
+    """前端展示用名称，如「角色卡 · 简洁」「内置」。"""
+    if generator["source"] == "builtin":
+        return "内置"
+    return f"{OPTIONS_SOURCE_LABELS[generator['source']]} · {generator['name']}"
+
+
+def _options_owner(state: dict, generator: dict) -> str:
+    if generator["source"] == "card":
+        return f"角色卡 {state['card']}"
+    if generator["source"] == "preset":
+        return f"预设 {state['preset']}"
+    return "内置"
+
+
+def options_instruction(state: dict, generator: dict, env: dict) -> str:
+    """渲染某个选项生成器的完整指令。
+
+    块为空、宏求值失败都直接抛 ValueError，不静默兜底——选项阶段会把它记成
+    options_error，正文照常落盘。输出格式（每行「- 」开头、无合适选项输出「无」）由
+    parse_options 固定，作者必须在自己的指令里写清楚。
+    """
+    raw = generator["text"]
+    owner = _options_owner(state, generator)
+    label = f'{owner} 的 <preset_options name="{generator["name"]}">'
     if not raw.strip():
-        raise ValueError(f"预设 {preset.get('id')} 的 <preset_options> 块为空")
+        raise ValueError(f"{label} 块为空")
     try:
         text = render_template(raw, env)
     except ValueError as e:
-        raise ValueError(f"预设 {preset.get('id')} 的 <preset_options> 渲染失败: {e}") from e
+        raise ValueError(f"{label} 渲染失败: {e}") from e
     if not text.strip():
-        raise ValueError(f"预设 {preset.get('id')} 的 <preset_options> 渲染后为空")
+        raise ValueError(f"{label} 渲染后为空")
     return text
+
+
+def render_option_generator(state: dict, generator: dict) -> str:
+    """按当前会话的角色卡/预设宏环境渲染一个生成器；不存在时由调用方负责。"""
+    preset = load_presets()[state["preset"]]
+    card = load_cards()[state["card"]]
+    return options_instruction(state, generator, _preset_env(state, preset, card))
 
 
 # 文件系统明确不允许的字符（Windows 保留字符 + 控制字符）
@@ -576,7 +677,6 @@ def load_presets() -> dict:
             for m in SECTION_RE.finditer(body)
         ]
         uim = USER_INPUT_RE.search(body)
-        om = OPTIONS_RE.search(body)
         presets[p.stem] = {
             "id": p.stem,
             "name": meta.get("name") or p.stem,
@@ -589,9 +689,8 @@ def load_presets() -> dict:
             "tools": meta.get("tools"),
             # 用户输入后处理模板,渲染时提供 user_input 变量;缺省 None 表示原样透传
             "user_input_template": uim.group(1).strip() if uim else None,
-            # 选项请求的指令块；缺省 None = 用 OPTIONS_INSTRUCTION 回退。
-            # 不在这里渲染：宏依赖角色卡与会话状态，每次请求时再算（见 options_instruction）。
-            "options_instruction": om.group(1).strip() if om else None,
+            # 选项生成器块；不在这里渲染，宏依赖角色卡与会话状态，每次请求时再算。
+            "options_generators": parse_options_generators(body, f"预设 {p.stem}"),
         }
     _CACHE["presets"] = (sig, presets)
     return dict(presets)
@@ -618,6 +717,7 @@ def load_cards() -> dict:
             "setting": m.group(1).strip() if m else "",
             "user_setting": um.group(1).strip() if um else "",
             "beginnings": [b.group(1).strip() for b in BEGINNING_RE.finditer(body)],
+            "options_generators": parse_options_generators(body, f"角色卡 {cid}"),
         }
     _CACHE["cards"] = (sig, cards)
     return dict(cards)
@@ -760,10 +860,12 @@ def create_session(user: str | None, name: str, preset: str, card: str):
     才进入预设。角色卡里的 `<game_beginning>` 只是前端的候选文本。
     """
     cards = load_cards()
-    if preset not in load_presets():
+    presets = load_presets()
+    if preset not in presets:
         raise ValueError(f"预设不存在: {preset}")
     if card not in cards:
         raise ValueError(f"角色卡不存在: {card}")
+    preset_obj = presets[preset]
     card_obj = cards[card]
     # 裸名里不能有 "/"：会话键用 "/" 分隔用户名与裸会话名（见 bare_session_name），
     # 混进来会被 split_scope 当成作用域前缀，会话落进 sessions/<前半截>/ 后就找不回来了
@@ -801,6 +903,9 @@ def create_session(user: str | None, name: str, preset: str, card: str):
         # 创建时快照思考强度与选项开关,之后前端可按会话覆盖
         "reasoning_effort": resolve_reasoning_effort(prev.get("reasoning_effort"), settings),
         "options_enabled": resolve_options_enabled(prev.get("options_enabled"), settings),
+        # 具体选择在创建时定下（卡 > 预设 > 内置），不继承上一个会话：
+        # 不同预设/卡下的同名块未必是同一份提示词。之后前端可随时切换。
+        "options_generator": option_generators(preset_obj, card_obj)[0]["id"],
     }
     save_state(state)
     return state
@@ -1174,14 +1279,15 @@ def build_input(state: dict, history: list, turn: TurnConfig) -> list:
 
 
 def build_options_input(state: dict, history: list, entry: dict, turn: TurnConfig) -> list:
-    """拼装「选项请求」的输入：正文请求的输入 + 本轮的助手回复 + 预设的选项指令。
+    """拼装「选项请求」的输入：正文请求的输入 + 本轮的助手回复 + 当前生效的选项指令。
 
     history 是不含本轮的那段历史，本轮回复就是即将落盘的那一块（content + rounds）。
     直接用它拼，等于让选项请求成为正文请求的严格续写：正文循环最后一次请求的前缀能整段
     命中，每轮只多付末尾那条回复加几十个 token。
 
-    选项指令来自预设的 <preset_options> 块（宏按本会话的角色卡渲染）；未定义时回退到
-    OPTIONS_INSTRUCTION。它作为最后一条 user 消息追加，所以换指令只影响末尾、不碰前缀。
+    选项指令来自当前生效的选项生成器（角色卡或预设的 <preset_options> 块，缺省内置；
+    宏按本会话的角色卡渲染）。它作为最后一条 user 消息追加，所以换生成器只影响末尾、
+    不碰前缀。
 
     必须与正文请求共用同一份 config（同 model / 同 tools / 同 thinking 配置、不加
     response_format），否则前缀整体失配——这是硬约束，不是优化。
@@ -1189,7 +1295,8 @@ def build_options_input(state: dict, history: list, entry: dict, turn: TurnConfi
     items = list(build_input(state, history + [entry], turn))
     preset = load_presets()[state["preset"]]
     card = load_cards()[state["card"]]
-    instruction = options_instruction(preset, _preset_env(state, preset, card))
+    generator = resolve_option_generator(state)
+    instruction = options_instruction(state, generator, _preset_env(state, preset, card))
     if turn.endpoint.api_type == "chat_completions":
         items.append({"role": "user", "content": instruction})
     else:
