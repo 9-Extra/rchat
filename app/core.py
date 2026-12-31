@@ -894,7 +894,8 @@ def list_sessions(user: str | None = None) -> list:
     return out
 
 
-def create_session(user: str | None, name: str, preset: str, card: str):
+def create_session(user: str | None, name: str, preset: str, card: str,
+                   save_user_config: bool = True):
     """新建会话并返回 state。user 是归属用户（本地模式 None），name 是裸会话名。
 
     名字的作用域拼装、归一化与「留空自动命名」都在这儿做：其余端点都按「带作用域的
@@ -902,6 +903,9 @@ def create_session(user: str | None, name: str, preset: str, card: str):
 
     开局不再在创建时选定：新会话的 opening_input 为空，由玩家在对话区选/改第一句后
     才进入预设。角色卡里的 `<game_beginning>` 只是前端的候选文本。
+
+    save_user_config=False（外部 agent 测试用）时初始值仍读用户配置，但不回写用户配置，
+    后续该会话的偏好类端点也只改会话、不写 user_config（见 server._remember_user_config）。
     """
     cards = load_cards()
     presets = load_presets()
@@ -949,11 +953,14 @@ def create_session(user: str | None, name: str, preset: str, card: str):
         "options_generator": _user_default_option_generator(prefs, card_obj["id"], generators),
     }
 
-    def remember(p: dict) -> None:
-        p["preset"] = preset
-        p["endpoint"] = endpoint
+    if save_user_config:
+        def remember(p: dict) -> None:
+            p["preset"] = preset
+            p["endpoint"] = endpoint
 
-    update_user_config(user, remember)
+        update_user_config(user, remember)
+    else:
+        state["save_user_config"] = False
     d.mkdir(parents=True)
     (d / "history.jsonl").touch()
     save_state(state)

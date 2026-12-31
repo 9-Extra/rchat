@@ -160,6 +160,12 @@ def _with_options_generator(state: dict) -> dict:
     return state
 
 
+def _remember_user_config(user: str | None, state: dict, update) -> None:
+    """会话级偏好回写到 user_config；测试会话（save_user_config=False）只改会话不落用户配置。"""
+    if state.get("save_user_config", True):
+        core.update_user_config(user, update)
+
+
 # 每会话一把锁，解决两个问题：
 # 1) 「检查是否在生成」与「注册本轮生成」之间原本有个毫秒级窗口（_busy 在工作线程里
 #    跑，_active 在事件循环里写）：撞上时回滚会被随后那一轮的 save_history 覆盖回去；
@@ -313,6 +319,7 @@ class CreateSession(BaseModel):
     name: str = ""
     preset: str
     card: str
+    save_user_config: bool = True
 
 
 @app.get("/api/user_config")
@@ -325,7 +332,9 @@ def get_user_config(user: str | None = Depends(current_user)):
 def post_session(req: CreateSession, user: str | None = Depends(current_user)):
     # 名字归一化、留空自动命名、作用域拼装都在 core.create_session 里（格式规则只在一处）
     try:
-        state = core.create_session(user, req.name, req.preset, req.card)
+        state = core.create_session(
+            user, req.name, req.preset, req.card, save_user_config=req.save_user_config
+        )
         return _with_options_generator(state)
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -382,6 +391,17 @@ def get_session(name: str, history_from: int = 0, user: str | None = Depends(cur
         raise HTTPException(404, "session 不存在")
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@app.get("/api/sessions/{name}/world")
+def get_world(name: str, user: str | None = Depends(current_user)):
+    """只读查看已提交的世界状态与函数源码（供外部测试 agent 核对数值，不触发模型请求）。"""
+    key = _key(user, name)
+    try:
+        core.load_state(key)
+    except FileNotFoundError:
+        raise HTTPException(404, "session 不存在")
+    return {"text": world.dump_text(key)}
 
 
 @app.get("/api/sessions/{name}/assets/{asset}")
@@ -498,7 +518,7 @@ async def switch_preset(name: str, req: SwitchPreset, user: str | None = Depends
             state = core.load_state(key)
             old_preset, old_id = state["preset"], state.get("options_generator")
             state["preset"] = req.preset
-            core.update_user_config(user, lambda p: p.__setitem__("preset", req.preset))
+            _remember_user_config(user, state, lambda p: p.__setitem__("preset", req.preset))
             # 换预设时，旧预设里的选择一律作废（同名块内容也可能完全不同），落到新环境
             # 的默认项；卡/内置的选择不受预设影响，仍存在就保留。始终存具体 id，不留
             # 「自动」状态。
@@ -535,7 +555,7 @@ async def set_reasoning_effort(
         state = core.load_state(key)
         state["reasoning_effort"] = req.effort
         core.save_state(state)
-        core.update_user_config(user, lambda p: p.__setitem__("reasoning_effort", req.effort))
+        _remember_user_config(user, state, lambda p: p.__setitem__("reasoning_effort", req.effort))
     return state
 
 
@@ -558,11 +578,15 @@ async def set_endpoint(name: str, req: SetEndpoint, user: str | None = Depends(c
         settings = core.load_settings()
         state["endpoint"] = req.index
 
-        def remember(p: dict) -> None:
-            p["endpoint"] = req.index
-            state["temperature"] = core.user_temperature_from(p, req.index, settings)
+        if state.get("save_user_config", True):
+            def remember(p: dict) -> None:
+                p["endpoint"] = req.index
+                state["temperature"] = core.user_temperature_from(p, req.index, settings)
 
-        core.update_user_config(user, remember)
+            core.update_user_config(user, remember)
+        else:
+            prefs = core.load_user_config(user)
+            state["temperature"] = core.user_temperature_from(prefs, req.index, settings)
         core.save_state(state)
     return state
 
@@ -628,7 +652,7 @@ async def set_params(name: str, req: SetParams, user: str | None = Depends(curre
                 else:
                     p["max_tokens"] = req.max_tokens
 
-        core.update_user_config(user, remember)
+        _remember_user_config(user, state, remember)
     return state
 
 
@@ -645,7 +669,7 @@ async def set_options(name: str, req: SetOptions, user: str | None = Depends(cur
         state = core.load_state(key)
         state["options_enabled"] = req.enabled
         core.save_state(state)
-        core.update_user_config(user, lambda p: p.__setitem__("options_enabled", req.enabled))
+        _remember_user_config(user, state, lambda p: p.__setitem__("options_enabled", req.enabled))
     return state
 
 
@@ -735,7 +759,7 @@ async def set_options_generator(
                     p["options_generators"] = mapping
                 mapping[card_id] = req.id
 
-            core.update_user_config(user, remember)
+            _remember_user_config(user, state, remember)
         except FileNotFoundError:
             raise HTTPException(404, "session 不存在")
         except ValueError as e:

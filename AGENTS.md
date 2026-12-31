@@ -36,6 +36,7 @@
 | `app/text.py` | 纯文本小工具：`truncate_middle`（工具输出统一截断） |
 | `app/static/index.html` | 全部前端 |
 | `preset/` `games/` | 预设与角色卡；`GM-safe.md` / `GM-ptc.md` 是可提交示例 |
+| `gm_client.py` | 外部 agent 测卡 CLI（走线上 HTTP/SSE，只用 stdlib + httpx、不 import `app.*`）；测试方法 skill 在 `skills/rchat-card-test/` |
 | `deploy/` | systemd / Caddy / nginx / TLS，运维看 `deploy/README.md` |
 
 ## 硬约束
@@ -45,7 +46,7 @@
 - `core.build_turn(state)` 是 `TurnConfig` 的唯一构造点。`server` 的预览 / 正文 / 重掷选项三个入口共用同一个 `TurnConfig`，所以上下文形状与请求形状不可能各说各话。新增请求期参数走这里，别在半路重新读 config。
 
 ### 会话与落盘
-- **用户级默认配置与用户会话分开**：存 `sessions/<user>/user_config.json`（本地模式 `sessions/user_config.json`），删除任何会话都不影响它。字段为 `preset`、`endpoint`、`temperatures`（按端点下标字符串记温度）、`max_tokens`、`reasoning_effort`、`options_enabled`、`options_generators`（按角色卡 id 记手动选过的生成器 id）。新建会话从这里取默认值，**不再查找最近创建的会话继承**；各参数/预设/端点/选项开关/选项生成器修改端点同步更新它。读改写给用户配置的入口是 `load_user_config` / `update_user_config`（后者在进程内锁里完成读-改-`_atomic_write_text`），不要绕过锁直接写。界面保持透明：新建弹窗仅从 `GET /api/user_config` 预填预设（失效则回退列表第一项），没有独立配置页。
+- **用户级默认配置与用户会话分开**：存 `sessions/<user>/user_config.json`（本地模式 `sessions/user_config.json`），删除任何会话都不影响它。字段为 `preset`、`endpoint`、`temperatures`（按端点下标字符串记温度）、`max_tokens`、`reasoning_effort`、`options_enabled`、`options_generators`（按角色卡 id 记手动选过的生成器 id）。新建会话从这里取默认值，**不再查找最近创建的会话继承**；各参数/预设/端点/选项开关/选项生成器修改端点同步更新它。读改写给用户配置的入口是 `load_user_config` / `update_user_config`（后者在进程内锁里完成读-改-`_atomic_write_text`），不要绕过锁直接写。例外：建会话传 `save_user_config: false`（供外部 agent 测卡）时 `state.save_user_config = False`，初始值仍读用户配置，但创建及该会话后续所有偏好修改端点（预设/端点/参数/思考强度/选项/选项生成器）只改会话本身、不回写 `user_config`；回写统一经 `server._remember_user_config` 判断，`/fork` 复制 state 因此分支也继承。这类会话仍属于当前用户、正常出现在侧栏。界面保持透明：新建弹窗仅从 `GET /api/user_config` 预填预设（失效则回退列表第一项），没有独立配置页。
 - 会话键 = `core.session_key(user, name)`，即 `"<user>/<name>"`（本地模式 `user=None` 时是裸名），落盘 `sessions/<user>/<name>/`。**API 路径只暴露裸名**，用户名只从 cookie 取——这也顺带避开 `%2F` 被 Starlette 解码成 `/`、`{name}` 匹配不上的问题。
 - 会话名归一化（strip、`/`→`-`、空名自动命名）只在 `core.create_session` 一处。其它端点只定位已存在的会话，不自己造名字。
 - 一切落盘走 `core._atomic_write_text`（同目录临时名 + `os.replace` + 每路径进程内锁）。不用它的后果是实测过的：同步端点跑在线程池里，两人同时写同一文件，每 1000 次约 39 次失败（Linux `FileNotFoundError`、Windows `WinError 32`）。
