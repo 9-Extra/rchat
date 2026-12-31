@@ -789,17 +789,6 @@ def build_turn(state: dict) -> TurnConfig:
     )
 
 
-def _latest_session_state(user: str | None = None) -> dict | None:
-    """created_at 最大的会话 state（新会话继承其模型与生成参数配置）；无会话返回 None。
-
-    user 给定时只在同一用户的会话里找——否则新会话会继承别人的端点与温度。
-    """
-    states = list_sessions(user)
-    if not states:
-        return None
-    return max(states, key=lambda s: s.get("created_at") or 0)
-
-
 def resolve_reasoning_effort(state_value, settings: Settings) -> str:
     """解析实际生效的思考强度：会话值合法直接用，否则用全局默认（config 里写错在解析时就报错）。"""
     if state_value in EFFORT_LEVELS:
@@ -829,6 +818,61 @@ def resolve_compact_keep_turns(state_value, settings: Settings) -> int:
 
 
 # ---------- session 存储 ----------
+
+
+_USER_CONFIG_FILENAME = "user_config.json"
+_USER_CONFIG_LOCK = threading.RLock()
+
+
+def _user_config_path(user: str | None) -> Path:
+    root = SESSIONS_DIR / safe_dir_name(user) if user else SESSIONS_DIR
+    return root / _USER_CONFIG_FILENAME
+
+
+def load_user_config(user: str | None) -> dict:
+    """读用户级默认偏好；文件不存在或内容不是对象时返回空 dict。"""
+    with _USER_CONFIG_LOCK:
+        path = _user_config_path(user)
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+
+def update_user_config(user: str | None, update) -> dict:
+    """在同一把进程内锁里完成读-改-原子写，避免同用户跨会话并发改丢字段。"""
+    with _USER_CONFIG_LOCK:
+        data = load_user_config(user)
+        update(data)
+        path = _user_config_path(user)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+        return data
+
+
+def _user_temperatures(prefs: dict) -> dict:
+    raw = prefs.get("temperatures")
+    return raw if isinstance(raw, dict) else {}
+
+
+def user_temperature_from(prefs: dict, endpoint: int, settings: Settings):
+    value = _user_temperatures(prefs).get(str(endpoint))
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 2:
+        return value
+    return settings.temperature
+
+
+def _user_default_option_generator(prefs: dict, card_id: str, generators: list[dict]) -> str:
+    mapping = prefs.get("options_generators")
+    wanted = mapping.get(card_id) if isinstance(mapping, dict) else None
+    ids = {g["id"] for g in generators}
+    if isinstance(wanted, str) and wanted in ids:
+        return wanted
+    return generators[0]["id"]
+
 
 def _session_dir(name: str) -> Path:
     """会话键 -> 目录。带作用域的键落 sessions/<用户名>/<会话名>/，裸名仍落 sessions/<会话名>/。"""
@@ -877,12 +921,11 @@ def create_session(user: str | None, name: str, preset: str, card: str):
     d = _session_dir(key)
     if d.exists():
         raise ValueError(f"session 已存在: {bare}")
-    d.mkdir(parents=True)
-    (d / "history.jsonl").touch()
     settings = load_settings()
-    # 模型端点与生成参数继承上一个会话（最近创建者，只在同一用户范围内找）；
-    # 没有会话时回退端点 0 + config 默认值
-    prev = _latest_session_state(user) or {}
+    prefs = load_user_config(user)
+    endpoint = resolve_endpoint_index(prefs.get("endpoint"), settings)
+    temperature = user_temperature_from(prefs, endpoint, settings)
+    generators = option_generators(preset_obj, card_obj)
     state = {
         # id 是用户作用域内的目录名（前端 URL 用它）；owner 是归属用户（本地模式为 None）
         "id": d.name,
@@ -897,16 +940,22 @@ def create_session(user: str | None, name: str, preset: str, card: str):
         "created_at": time.time(),
         # 每会话固定的 UUID v4,作为 X-Opencode-Session 请求头发送(opencode-go 风控)
         "chat_id": str(uuid.uuid4()),
-        "endpoint": resolve_endpoint_index(prev.get("endpoint"), settings),
-        "temperature": resolve_temperature(prev.get("temperature"), settings),
-        "max_tokens": resolve_max_tokens(prev.get("max_tokens"), settings),
-        # 创建时快照思考强度与选项开关,之后前端可按会话覆盖
-        "reasoning_effort": resolve_reasoning_effort(prev.get("reasoning_effort"), settings),
-        "options_enabled": resolve_options_enabled(prev.get("options_enabled"), settings),
-        # 具体选择在创建时定下（卡 > 预设 > 内置），不继承上一个会话：
-        # 不同预设/卡下的同名块未必是同一份提示词。之后前端可随时切换。
-        "options_generator": option_generators(preset_obj, card_obj)[0]["id"],
+        "endpoint": endpoint,
+        "temperature": temperature,
+        "max_tokens": resolve_max_tokens(prefs.get("max_tokens"), settings),
+        "reasoning_effort": resolve_reasoning_effort(prefs.get("reasoning_effort"), settings),
+        "options_enabled": resolve_options_enabled(prefs.get("options_enabled"), settings),
+        # 该卡手动选过的生成器仍适用于当前预设/卡时优先用，否则回退卡 > 预设 > 内置
+        "options_generator": _user_default_option_generator(prefs, card_obj["id"], generators),
     }
+
+    def remember(p: dict) -> None:
+        p["preset"] = preset
+        p["endpoint"] = endpoint
+
+    update_user_config(user, remember)
+    d.mkdir(parents=True)
+    (d / "history.jsonl").touch()
     save_state(state)
     return state
 

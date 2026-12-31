@@ -315,6 +315,12 @@ class CreateSession(BaseModel):
     card: str
 
 
+@app.get("/api/user_config")
+def get_user_config(user: str | None = Depends(current_user)):
+    """前端新建会话弹窗读取默认预设；其余项由后端建会话时直接套用。"""
+    return core.load_user_config(user)
+
+
 @app.post("/api/sessions")
 def post_session(req: CreateSession, user: str | None = Depends(current_user)):
     # 名字归一化、留空自动命名、作用域拼装都在 core.create_session 里（格式规则只在一处）
@@ -492,6 +498,7 @@ async def switch_preset(name: str, req: SwitchPreset, user: str | None = Depends
             state = core.load_state(key)
             old_preset, old_id = state["preset"], state.get("options_generator")
             state["preset"] = req.preset
+            core.update_user_config(user, lambda p: p.__setitem__("preset", req.preset))
             # 换预设时，旧预设里的选择一律作废（同名块内容也可能完全不同），落到新环境
             # 的默认项；卡/内置的选择不受预设影响，仍存在就保留。始终存具体 id，不留
             # 「自动」状态。
@@ -528,6 +535,7 @@ async def set_reasoning_effort(
         state = core.load_state(key)
         state["reasoning_effort"] = req.effort
         core.save_state(state)
+        core.update_user_config(user, lambda p: p.__setitem__("reasoning_effort", req.effort))
     return state
 
 
@@ -547,13 +555,20 @@ async def set_endpoint(name: str, req: SetEndpoint, user: str | None = Depends(c
         if not (0 <= req.index < len(eps)):
             raise HTTPException(400, f"端点下标越界: {req.index}（共 {len(eps)} 个端点）")
         state = core.load_state(key)
+        settings = core.load_settings()
         state["endpoint"] = req.index
+
+        def remember(p: dict) -> None:
+            p["endpoint"] = req.index
+            state["temperature"] = core.user_temperature_from(p, req.index, settings)
+
+        core.update_user_config(user, remember)
         core.save_state(state)
     return state
 
 
 class SetParams(BaseModel):
-    # 传 null 清除覆盖（回退全局默认）；未传的键不动
+    # 传 null 清除会话与用户默认里的覆盖（回退全局默认）；未传的键不动
     temperature: float | None = None
     max_tokens: int | None = None
     # 压缩时保留最近几轮原文；0 合法（全部压成摘要）
@@ -592,6 +607,28 @@ async def set_params(name: str, req: SetParams, user: str | None = Depends(curre
                     f"{req.compact_keep_turns}",
                 )
         core.save_state(state)
+        settings = core.load_settings()
+        endpoint = core.resolve_endpoint_index(state.get("endpoint"), settings)
+        fields = req.model_fields_set
+
+        def remember(p: dict) -> None:
+            if "temperature" in fields:
+                temps = p.get("temperatures")
+                if req.temperature is None:
+                    if isinstance(temps, dict):
+                        temps.pop(str(endpoint), None)
+                else:
+                    if not isinstance(temps, dict):
+                        temps = {}
+                        p["temperatures"] = temps
+                    temps[str(endpoint)] = req.temperature
+            if "max_tokens" in fields:
+                if req.max_tokens is None:
+                    p.pop("max_tokens", None)
+                else:
+                    p["max_tokens"] = req.max_tokens
+
+        core.update_user_config(user, remember)
     return state
 
 
@@ -608,6 +645,7 @@ async def set_options(name: str, req: SetOptions, user: str | None = Depends(cur
         state = core.load_state(key)
         state["options_enabled"] = req.enabled
         core.save_state(state)
+        core.update_user_config(user, lambda p: p.__setitem__("options_enabled", req.enabled))
     return state
 
 
@@ -689,6 +727,15 @@ async def set_options_generator(
                 raise HTTPException(400, f"选项生成器不存在: {req.id}")
             state["options_generator"] = req.id
             core.save_state(state)
+
+            def remember(p: dict, card_id: str = state["card"]) -> None:
+                mapping = p.get("options_generators")
+                if not isinstance(mapping, dict):
+                    mapping = {}
+                    p["options_generators"] = mapping
+                mapping[card_id] = req.id
+
+            core.update_user_config(user, remember)
         except FileNotFoundError:
             raise HTTPException(404, "session 不存在")
         except ValueError as e:

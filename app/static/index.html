@@ -1947,8 +1947,10 @@ $('genMask').addEventListener('click', e => {
   if (e.target === $('genMask')) $('genMask').style.display = 'none';
 });
 $('endpointSelect').onchange = async e => {
-  await api(`/api/sessions/${enc()}/endpoint`, post({ index: +e.target.value }));
-  cur.endpoint = +e.target.value;
+  const s = await api(`/api/sessions/${enc()}/endpoint`, post({ index: +e.target.value }));
+  cur.endpoint = s.endpoint;
+  cur.temperature = s.temperature;
+  $('tempInput').value = s.temperature ?? '';
 };
 // 温度/上限/压缩保留轮数：失焦或回车提交；清空则回退全局默认
 async function pushParams() {
@@ -1969,8 +1971,12 @@ $('keepTurnsInput').onchange = pushParams;
 // ---------- 新建会话 ----------
 // 开局不在这里选：建完会话后，对话区会用卡里的全部开局做「发送 / 修改」候选。
 $('newSessionBtn').onclick = async () => {
-  const [presets, cards] = await Promise.all([api('/api/presets'), api('/api/cards')]);
-  $('mPreset').innerHTML = presets.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  const [presets, cards, prefs] = await Promise.all([
+    api('/api/presets'), api('/api/cards'), api('/api/user_config'),
+  ]);
+  const defaultPreset = presets.some(p => p.id === prefs.preset) ? prefs.preset : presets[0]?.id;
+  $('mPreset').innerHTML = presets.map(p =>
+    `<option value="${esc(p.id)}" ${p.id === defaultPreset ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
   $('mCard').innerHTML = cards.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
   $('modalMask').style.display = 'flex';
 };
