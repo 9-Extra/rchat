@@ -56,22 +56,7 @@ auth:
 
 # 用外部 agent 测试角色卡
 
-`gm_client.py` 是供外部写卡 agent 的测卡入口，使用方法在 `skills/rchat-card-test/SKILL.md`。
-
-- 优先让 agent 连你正在跑的服务（默认 `http://127.0.0.1:25530`），测试会话默认叫 `test-...`，**直接出现在你的会话侧栏里**，可以实时或事后点开看；agent 默认不自动删它们。
-- 脚本建的会话带 `save_user_config: false`：初始参数照常读你的用户配置，但测试过程中改参数/预设/端点/选项都**不会写 `user_config.json`**，不影响你新建会话的默认值。
-- `catalog` 除了列出预设、角色卡和端点，还会列出当前账号下的**现有会话**（`sessions` 字段，按创建时间倒序，含卡/预设/轮数/`save_user_config` 摘要），agent 可以直接挑现有会话接着 `send` 或 `fork`，不必每次新建。客户端对 agent 完全同步：不暴露 `generating`，遇到会话正在生成会自动等它结束再执行（上限 `--timeout` 默认 900 秒）。
-- 手动运行示例：
-  ```bash
-  uv run python gm_client.py catalog
-  uv run python gm_client.py create --card "龙娘x猫娘" --preset "GM-safe"
-  uv run python gm_client.py send test-xxx --input "我想先四处看看"
-  uv run python gm_client.py world test-xxx
-  # 多分支并行：从 user 块下标 3 分出 3 个分支同时生成（结果按输入顺序汇总）
-  uv run python gm_client.py fanout test-xxx --index 3 --input "去城东" --input "去城西" --input "原地调查"
-  ```
-  并行是按**不同会话**同时生成（分叉出的各分支互不干扰，同一会话仍只能串行）；同时打上游的最大请求数受 `config.yaml` 里 `server.max_concurrent_generations`（默认 4，重启生效）限制，超出的分支会在服务端排队。
-  开启鉴权时传 `--user` / `--password`（或设环境变量 `RCHAT_USER` / `RCHAT_PASSWORD`）。
+`gm_client.py` 是供外部写卡 agent 的测卡入口，或者也可以让AI来替你继续故事，相关技能在 `skills/rchat-card-test/SKILL.md`。
 
 # 历史保存
 对话历史以jsonl格式保存在`./sessions/<用户名>/<name>`文件夹下（未启用鉴权时是 `./sessions/<name>`），其它需要保存的状态以json格式保存在同目录下另一个文件中。写入原子化，先写临时文件再改名，不会留下半截文件。
